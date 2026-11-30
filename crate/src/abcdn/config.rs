@@ -96,19 +96,26 @@ impl Config {
     }
 }
 
-/// Default for ABGEN_UPSTREAM_AB_REGISTRY: `asset-bundle-registry.<domain>` when the CDN is
-/// `ab-cdn.<domain>`; no default otherwise.
+/// Default for ABGEN_UPSTREAM_AB_REGISTRY, the registry that describes the upstream CDN's content:
+/// `asset-bundle-registry-abgen.<domain>` beside `abgen-cdn.<domain>` and
+/// `asset-bundle-registry.<domain>` beside `ab-cdn.<domain>`; no default otherwise.
 fn registry_for_ab_cdn(cdn: &str) -> Option<String> {
+    const REGISTRY_BY_CDN_LABEL: [(&str, &str); 2] = [
+        ("abgen-cdn.", "asset-bundle-registry-abgen."),
+        ("ab-cdn.", "asset-bundle-registry."),
+    ];
     let (scheme, authority) = cdn.split_once("://")?;
     if authority.contains('/') {
         return None;
     }
-    let domain = authority.to_ascii_lowercase();
-    let domain = domain.strip_prefix("ab-cdn.")?;
+    let authority = authority.to_ascii_lowercase();
+    let (registry, domain) = REGISTRY_BY_CDN_LABEL
+        .iter()
+        .find_map(|(label, registry)| Some((registry, authority.strip_prefix(label)?)))?;
     if domain.is_empty() {
         return None;
     }
-    Some(format!("{scheme}://asset-bundle-registry.{domain}"))
+    Some(format!("{scheme}://{registry}{domain}"))
 }
 fn content_connection_string() -> Option<String> {
     if let Ok(url) = env::var("CONTENT_PG_CONNECTION_STRING") {
@@ -196,6 +203,27 @@ mod tests {
             registry_for_ab_cdn("http://ab-cdn.localhost:5133").as_deref(),
             Some("http://asset-bundle-registry.localhost:5133")
         );
+    }
+
+    #[test]
+    fn abgen_registry_is_derived_beside_any_abgen_cdn() {
+        assert_eq!(
+            registry_for_ab_cdn("https://abgen-cdn.decentraland.org").as_deref(),
+            Some("https://asset-bundle-registry-abgen.decentraland.org")
+        );
+        assert_eq!(
+            registry_for_ab_cdn("https://abgen-cdn.decentraland.zone").as_deref(),
+            Some("https://asset-bundle-registry-abgen.decentraland.zone")
+        );
+        assert_eq!(
+            registry_for_ab_cdn("https://ABGEN-CDN.Example.org").as_deref(),
+            Some("https://asset-bundle-registry-abgen.example.org")
+        );
+        assert_eq!(
+            registry_for_ab_cdn("https://gateway.decentraland.org/abgen-cdn"),
+            None
+        );
+        assert_eq!(registry_for_ab_cdn("https://abgen-cdn."), None);
     }
 
     #[test]
