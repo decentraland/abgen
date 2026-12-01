@@ -117,6 +117,14 @@ impl Recipe {
     /// The current generation. Bump by one, in the commit that changes the output.
     ///
     /// History, newest first — a bump is only legible next to the change it names:
+    /// - `Animation` 1: in a glTF that carries clips, a `/` in a node name becomes `_` in
+    ///   both the GameObject name and the clip's curve paths
+    ///   (`animation::path_safe_node_name`). Unity splits a curve path on `/`, so before,
+    ///   every curve under such a node bound to nothing and the clips played without moving
+    ///   the rig. The rewrite is gated on the glTF carrying clips, exactly this recipe's
+    ///   gate. Only animated glTFs with a slashed node name change bytes; the rest of the
+    ///   animated lane is renamed and rebuilt for nothing, which is the over-approximation
+    ///   the module accepts.
     /// - `Ktx2` 1, introduced at 1: abgen decodes UASTC KTX2 and reads `KHR_texture_basisu`.
     ///   Before, a texture with only the extension resolved no image and its slot shipped
     ///   empty, and a KTX2 image never decoded, so every GLB that declares the
@@ -166,7 +174,7 @@ impl Recipe {
             Recipe::Glb => 0,
             Recipe::Texture => 0,
             Recipe::Skin => 1,
-            Recipe::Animation => 0,
+            Recipe::Animation => 1,
             Recipe::Font => 0,
             Recipe::Ktx2 => 1,
         }

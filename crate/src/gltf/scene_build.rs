@@ -906,11 +906,11 @@ pub(super) fn parse_impl(
         let base_name = |i: usize| -> String {
             if has_animation {
                 if !nodes[i].name.trim().is_empty() {
-                    return nodes[i].name.clone();
+                    return crate::animation::path_safe_node_name(&nodes[i].name);
                 }
                 if let Some(p) = nodes[i].primitives.first() {
                     if !p.name.trim().is_empty() {
-                        return p.name.clone();
+                        return crate::animation::path_safe_node_name(&p.name);
                     }
                 }
                 format!("Node-{i}")
