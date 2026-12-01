@@ -5,6 +5,9 @@ pub struct Job {
     pub entity_id: String,
     pub content_server_url: Option<String>,
     pub force: bool,
+    /// `false` writes no satellite rebuild record for this job, in either lane. Absent, null
+    /// or non-boolean means `true`.
+    pub satellite: bool,
     /// SQS `ApproximateReceiveCount`; 1 for direct/HTTP invokes. Approximate
     /// overcounts but never undercounts, so `>=` last-attempt checks are safe.
     pub receive_count: u32,
@@ -59,6 +62,7 @@ fn job_from_record(record: &Value) -> Result<Job> {
 
 fn job_from_value(v: &Value) -> Result<Job> {
     let force = v.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let satellite = v.get("satellite").and_then(Value::as_bool).unwrap_or(true);
 
     if let Some(id) = v.get("entityId").and_then(Value::as_str) {
         return Ok(Job {
@@ -68,6 +72,7 @@ fn job_from_value(v: &Value) -> Result<Job> {
                 .and_then(Value::as_str)
                 .map(normalize_content_server),
             force,
+            satellite,
             receive_count: 1,
         });
     }
@@ -85,6 +90,7 @@ fn job_from_value(v: &Value) -> Result<Job> {
             entity_id: validated_entity_id(id)?,
             content_server_url,
             force,
+            satellite,
             receive_count: 1,
         });
     }
@@ -246,6 +252,48 @@ mod tests {
         assert!(jobs_from_event(&e).unwrap()[0].force);
         let e = serde_json::json!({"entityId": "bafkforce2"});
         assert!(!jobs_from_event(&e).unwrap()[0].force);
+    }
+
+    #[test]
+    fn parses_satellite_flag() {
+        let satellite = |e: Value| jobs_from_event(&e).unwrap()[0].satellite;
+        // Absent, null and non-boolean values all mean true, as `force` reads a non-boolean as false.
+        assert!(satellite(serde_json::json!({"entityId": "bafksat001"})));
+        assert!(satellite(serde_json::json!({"entityId": "bafksat001", "satellite": null})));
+        assert!(satellite(serde_json::json!({"entityId": "bafksat001", "satellite": "false"})));
+        assert!(satellite(serde_json::json!({"entityId": "bafksat001", "satellite": true})));
+        assert!(!satellite(serde_json::json!({"entityId": "bafksat001", "satellite": false})));
+
+        let deployment = |flag: Option<bool>| {
+            let mut v = serde_json::json!({
+                "entity": {"entityId": "bafksat002"},
+                "contentServerUrls": ["https://example.test/content"]
+            });
+            if let Some(flag) = flag {
+                v["satellite"] = serde_json::json!(flag);
+            }
+            v
+        };
+        assert!(satellite(deployment(None)));
+        assert!(satellite(deployment(Some(true))));
+        assert!(!satellite(deployment(Some(false))));
+    }
+
+    #[test]
+    fn parses_satellite_flag_inside_an_sqs_record() {
+        let body = |flag: bool| {
+            serde_json::json!({"entityId": "bafksat003", "satellite": flag}).to_string()
+        };
+        let plain = serde_json::json!({"entityId": "bafksat004"}).to_string();
+        let e = serde_json::json!({"Records": [
+            {"body": body(false)},
+            {"body": body(true)},
+            {"body": plain},
+        ]});
+        let jobs = jobs_from_event(&e).unwrap();
+        assert!(!jobs[0].satellite);
+        assert!(jobs[1].satellite);
+        assert!(jobs[2].satellite);
     }
 
     #[test]

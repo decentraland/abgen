@@ -86,14 +86,16 @@ pub fn key(rebuilt_at_ms: u64, entity_id: &str) -> String {
 /// conversion job itself once the bundles are published. The conversion stands by then: one
 /// that failed errored out of the job before publishing (see `convert::exit_code_tests`).
 /// Genesis City scenes return `None` here; theirs follow the LOD lane
-/// (`lod::record_reuse_miss`).
+/// (`lod::record_reuse_miss`). A job with `satellite` false (`satellite: false` in its
+/// payload) writes none.
 pub fn on_conversion(
     proxy: &abgen::live::Proxy,
     entity_doc: &Value,
     entity_id: &str,
     content_server: &str,
+    satellite: bool,
 ) -> Option<String> {
-    if !is_world(content_server) {
+    if !satellite || !is_world(content_server) {
         return None;
     }
     publish(proxy, entity_doc, entity_id, content_server)
@@ -283,7 +285,7 @@ pub(crate) mod tests {
         let proxy = crate::convert::make_proxy(&cfg, "https://c/content");
         let doc = world("my-world.dcl.eth");
 
-        let key = on_conversion(&proxy, &doc, "bafkreiw0r1d", WORLDS)
+        let key = on_conversion(&proxy, &doc, "bafkreiw0r1d", WORLDS, true)
             .expect("a converted world is a capture request");
         assert!(
             key.starts_with(PREFIX) && key.ends_with("-bafkreiw0r1d.json"),
@@ -292,7 +294,7 @@ pub(crate) mod tests {
         assert_eq!(seen.lock().unwrap().clone(), vec![format!("PUT /{key}")]);
 
         assert!(
-            on_conversion(&proxy, &scene(&["0,0"]), "bafkcity", CATALYST).is_none(),
+            on_conversion(&proxy, &scene(&["0,0"]), "bafkcity", CATALYST, true).is_none(),
             "a city scene waits for its LOD rebuild"
         );
         assert_eq!(
@@ -300,6 +302,19 @@ pub(crate) mod tests {
             1,
             "only the world reached the space"
         );
+    }
+
+    /// A job that opts out writes no record, even for a world.
+    #[test]
+    fn a_job_without_satellite_writes_no_world_record() {
+        let (host, seen) =
+            crate::output::tests::serve(vec![(PREFIX_ROUTE.to_string(), 200, Vec::new())]);
+        let _space = crate::output::tests::point_space_at(&host);
+        let proxy = crate::convert::make_proxy(&crate::lod::tests::cfg(), "https://c/content");
+
+        let key = on_conversion(&proxy, &world("w.dcl.eth"), "bafkreiw0r1d", WORLDS, false);
+        assert_eq!(key, None);
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached the space");
     }
 
     /// A rejected put is no record: the summary must not name a key that does not exist.
@@ -310,7 +325,7 @@ pub(crate) mod tests {
         let _space = crate::output::tests::point_space_at(&host);
         let proxy = crate::convert::make_proxy(&crate::lod::tests::cfg(), "https://c/content");
 
-        let key = on_conversion(&proxy, &world("w.dcl.eth"), "bafkreiw0r1d", WORLDS);
+        let key = on_conversion(&proxy, &world("w.dcl.eth"), "bafkreiw0r1d", WORLDS, true);
         assert_eq!(key, None);
         assert_eq!(seen.lock().unwrap().len(), 1, "the put was attempted");
     }

@@ -188,6 +188,7 @@ SatelliteMaps/rebuild/{rebuiltAt}-{entityId}.json
     events, so a redelivery after a failed notify (which takes the already-converted path)
     cannot lose or duplicate it.
   - Failed conversions and already-converted skips write none. A forced reconversion writes one.
+  - A job carrying `"satellite": false` writes none, in either lane.
 - **Fields.**
   - `parcels`: the entity's parcel pointers, normalized to `x,y`. A city scene must have only
     parcels; a world's non-parcel pointers are dropped and the list may be empty.
@@ -427,6 +428,12 @@ SQS record batches whose bodies are catalyst `DeploymentToSqs` payloads
 without `contentServerUrls` is a parse failure, which retires the legacy
 LOD-generator messages (`lods` array, no server) that used to reach this
 queue. `"force": true` in either shape bypasses the already-converted skip.
+
+`"satellite": false` in either shape (and inside an SQS record body) writes no
+[satellite rebuild record](#satellite-rebuild-records) for the job, from either lane; the
+bundles, Bevy variants, LODs and the finished event are unchanged. Absent, `null` or a
+non-boolean value means `true`. A caller sets it for entities that live on a content server
+that is not the map's source, so that its scenes never request a map capture.
 
 ## Reusing an unchanged build
 

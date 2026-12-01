@@ -14,6 +14,7 @@ fn convert(
     entity: &serde_json::Value,
     entity_id: &str,
     content_server: &str,
+    satellite: bool,
 ) -> Result<serde_json::Value> {
     let (platforms, rejected) = supported_platforms(&cfg.platforms);
     if !rejected.is_empty() {
@@ -76,7 +77,7 @@ fn convert(
     // The reuse index missed: something the map shows changed, and a build is requested.
     // That is the capture request, written before the build so a build that then fails
     // cannot suppress it.
-    let satellite_record = record_reuse_miss(proxy, entity, entity_id, content_server);
+    let satellite_record = record_reuse_miss(proxy, entity, entity_id, content_server, satellite);
 
     let outcome = abgen::lodgen::generate(&params)
         .with_context(|| format!("generate LOD bundles for {entity_id}"))?;
@@ -179,6 +180,7 @@ pub fn follow_up(
     proxy: &Arc<Proxy>,
     entity_id: &str,
     content_server: &str,
+    satellite: bool,
 ) -> Option<serde_json::Value> {
     if !cfg.lods_enabled {
         return None;
@@ -194,7 +196,7 @@ pub fn follow_up(
     if !is_scene(&entity) {
         return None;
     }
-    let result = convert(cfg, proxy, &entity, entity_id, content_server);
+    let result = convert(cfg, proxy, &entity, entity_id, content_server, satellite);
     if let Err(e) = &result {
         eprintln!("lods: {entity_id}: LOD generation failed ({e:#}); the conversion stands");
     }
@@ -218,14 +220,15 @@ pub fn follow_up(
 /// follows succeeds: the map is captured from the asset bundles, not the LODs. Worlds are
 /// not this lane's: every one of their deployments is recorded by the conversion job
 /// (`satellite::on_conversion`). A failed conversion never gets here: `follow_up` runs no
-/// lane for it.
+/// lane for it. A job with `satellite` false writes none.
 fn record_reuse_miss(
     proxy: &Arc<Proxy>,
     entity: &serde_json::Value,
     entity_id: &str,
     content_server: &str,
+    satellite: bool,
 ) -> Option<String> {
-    if crate::satellite::is_world(content_server) {
+    if !satellite || crate::satellite::is_world(content_server) {
         return None;
     }
     crate::satellite::publish(proxy, entity, entity_id, content_server)
@@ -1016,7 +1019,7 @@ mod follow_up_tests {
             ..tests::cfg()
         };
         let proxy = crate::convert::make_proxy(&cfg, "https://c/content");
-        assert!(follow_up(&cfg, &proxy, "bafk", "https://c/content").is_none());
+        assert!(follow_up(&cfg, &proxy, "bafk", "https://c/content", true).is_none());
     }
 
     #[test]
@@ -1118,7 +1121,7 @@ mod follow_up_tests {
             "type": "scene", "pointers": ["0,0", "-1,0"], "timestamp": 1_724_000_000_000u64
         });
 
-        let key = record_reuse_miss(&proxy, &scene, "bafkE", catalyst)
+        let key = record_reuse_miss(&proxy, &scene, "bafkE", catalyst, true)
             .expect("a reuse miss is a capture request");
         assert!(
             key.starts_with("SatelliteMaps/rebuild/") && key.ends_with("-bafkE.json"),
@@ -1144,6 +1147,7 @@ mod follow_up_tests {
                 &scene,
                 "bafkE",
                 "https://worlds-content-server.decentraland.org",
+                true,
             )
             .is_none(),
             "a world's record is the conversion job's, not the LOD lane's"
@@ -1153,6 +1157,12 @@ mod follow_up_tests {
             1,
             "only the city miss reached the space"
         );
+
+        assert!(
+            record_reuse_miss(&proxy, &scene, "bafkE", catalyst, false).is_none(),
+            "a job with satellite false writes no record"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "the opted-out miss wrote nothing");
     }
 }
 

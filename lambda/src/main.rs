@@ -383,7 +383,7 @@ fn handle_job(cfg: &config::Config, job: &event::Job) -> Result<serde_json::Valu
     // reaches this line stands (its exit codes are 0 or the tolerated 12, see
     // `convert::exit_code_tests`); one that failed errored out above, so the lane never runs
     // for it and the redelivery or deployment that converts cleanly is the next attempt.
-    if let Some(lods) = lod::follow_up(cfg, &proxy, &job.entity_id, content_server) {
+    if let Some(lods) = lod::follow_up(cfg, &proxy, &job.entity_id, content_server, job.satellite) {
         summary["lods"] = lods;
     }
     // The Bevy variants lane runs for every entity, after its bundles, on the same terms:
@@ -458,8 +458,13 @@ fn convert_asset_bundles(
         // never write it. Genesis City records are the LOD lane's (`lod::record_reuse_miss`).
         || {
             let upload = output::publish(cfg, &agent, proxy, &entity_doc, &outcome)?;
-            let record =
-                satellite::on_conversion(proxy, &entity_doc, &job.entity_id, content_server);
+            let record = satellite::on_conversion(
+                proxy,
+                &entity_doc,
+                &job.entity_id,
+                content_server,
+                job.satellite,
+            );
             Ok((upload, record))
         },
         || {
@@ -713,6 +718,7 @@ mod tests {
                 entity_id: entity_id.to_string(),
                 content_server_url: None,
                 force: false,
+                satellite: true,
                 receive_count: 1,
             }),
         }
@@ -905,6 +911,7 @@ mod tests {
             entity_id: "bafktomb01".to_string(),
             content_server_url: Some("http://10.0.3.7:8500".to_string()),
             force: false,
+            satellite: true,
             receive_count,
         };
 
@@ -1002,6 +1009,7 @@ mod tests {
             entity_id: "bafkurl001".to_string(),
             content_server_url: url.map(str::to_string),
             force: false,
+            satellite: true,
             receive_count: 3,
         };
         let ok = "https://peer.decentraland.org/content";
