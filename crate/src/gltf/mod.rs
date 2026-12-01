@@ -369,6 +369,42 @@ mod tests {
     }
 
     #[test]
+    fn slashed_node_names_reach_their_curves_in_animated_gltfs() {
+        // Blender exports a root like `Ash / skeleton`; Unity splits curve paths on `/`, so
+        // the GameObject name and the curve path both have to lose the separator, the same
+        // way, or the clip binds to nothing.
+        let doc = |anim: &str| {
+            format!(
+                r#"{{
+                "asset": {{"version": "2.0"}},
+                {anim}
+                "scene": 0,
+                "scenes": [{{"nodes": [0]}}],
+                "nodes": [
+                    {{"name": "Ash / skeleton", "children": [1]}},
+                    {{"name": "Root"}}
+                ]
+            }}"#
+            )
+        };
+        let animated = doc(ANIM);
+        let scene = super::parse(animated.as_bytes(), ".gltf", None, false, false).expect("parse");
+        assert_eq!(scene.unique_node_names[0], "Ash _ skeleton");
+
+        let json: J = serde_json::from_str(&animated).unwrap();
+        let (names, parent) = crate::animation::glb::node_names_and_parents_from_json(&json);
+        assert_eq!(
+            crate::animation::glb::animation_path(1, &names, &parent),
+            format!("{}/Root", scene.unique_node_names[0])
+        );
+
+        // Nothing resolves a path in a glTF without clips, so its names stay as authored.
+        let still = doc("");
+        let scene = super::parse(still.as_bytes(), ".gltf", None, false, false).expect("parse");
+        assert_eq!(scene.unique_node_names[0], "Ash / skeleton");
+    }
+
+    #[test]
     fn node_names_skip_colliders() {
         let gltf = format!(
             r#"{{

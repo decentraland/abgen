@@ -16,6 +16,19 @@ const PATH_WEIGHTS: &str = "weights";
 const CLASS_ID_SMR: i64 = 137;
 const DEFAULT_WEIGHT: f64 = 0.3333333432674408;
 
+/// A glTF node name as a GameObject name that an animation curve path can reach.
+///
+/// Unity resolves a clip's curve path by splitting it on `/` and walking one child per
+/// segment, so a node named `Ash / skeleton` is unreachable: the walk looks for a child
+/// `Ash ` and stops. Every curve below that node then binds to nothing and the clip plays
+/// without moving anything. Replacing the separator keeps the name readable and makes the
+/// path resolve. The GameObject name and the curve path must take the same rewrite, which is
+/// why both naming passes (`gltf::scene_build` and [`glb::node_names_and_parents_from_json`])
+/// call this, and only for glTFs that carry clips — nothing resolves a path in the others.
+pub(crate) fn path_safe_node_name(name: &str) -> String {
+    name.replace('/', "_")
+}
+
 pub(crate) mod glb {
     use serde_json::Value as J;
 
@@ -165,13 +178,13 @@ pub(crate) mod glb {
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string());
                 if let Some(s) = explicit {
-                    return s;
+                    return super::path_safe_node_name(&s);
                 }
                 if let Some(mi) = node["mesh"].as_u64() {
                     if let Some(mesh) = meshes.get(mi as usize) {
                         if let Some(mn) = mesh["name"].as_str() {
                             if !mn.is_empty() {
-                                return mn.to_string();
+                                return super::path_safe_node_name(mn);
                             }
                         }
                     }
