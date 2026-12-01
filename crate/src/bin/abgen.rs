@@ -46,9 +46,10 @@ ENV:
                             sdk-commands preview server): manifest requests re-download
                             and sha256 entity content, pruning stale conversions when
                             bytes changed under an unchanged hash (default off)
-  ABGEN_UPSTREAM_AB_CDN     production ab-cdn URL to read-through on local+JIT misses
-                            (keeps wearables/emotes working when a client points its
-                            whole optimized-assets base URL here); unset disables
+  ABGEN_UPSTREAM_AB_CDN     production CDN URL (e.g. https://abgen-cdn.decentraland.org)
+                            to read-through on local+JIT misses (keeps wearables/emotes
+                            working when a client points its whole optimized-assets base
+                            URL here); unset disables
   AB_REGISTRY_PG_CONNECTION_STRING  optional registry Postgres DB
                             (denylist + spawn overrides; migrations run on boot)
   API_ADMIN_TOKEN           optional bearer token guarding the queue/admin routes
