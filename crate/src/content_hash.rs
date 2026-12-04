@@ -5,9 +5,9 @@
 //! CID and reused by later conversions. The CID is recomputed here from the bytes the way
 //! Decentraland content servers produce it:
 //!
-//! - `Qm...` (CIDv0): the IPFS UnixFS DAG-PB file tree with 256 KiB chunks and a SHA-256
-//!   multihash (what `ipfs add` prints). A bare SHA-256 multihash of the whole file is accepted
-//!   too, since it names the bytes just as uniquely.
+//! - `Qm...` (CIDv0), in either of two forms: the bare SHA-256 multihash of the whole file (what
+//!   the current `@dcl/hashing` `hashV0` produces), or the IPFS UnixFS DAG-PB file tree with
+//!   256 KiB chunks and a SHA-256 multihash (what `ipfs add` prints).
 //! - `ba...` (CIDv1, base32 lower): a file of at most one chunk is one raw leaf (`bafkrei...`);
 //!   a larger file is a balanced UnixFS DAG-PB tree (`bafybei...`) of raw leaves, at most 174
 //!   children per node.
@@ -248,8 +248,11 @@ pub fn verify_hash(data: &[u8], expected: &str) -> bool {
         return false;
     }
     if expected.starts_with("Qm") {
-        hash_v0_unixfs(data) == expected
-            || (hash_v0_sha256(data) == expected && !is_unixfs_file_block(data))
+        if hash_v0_sha256(data) == expected {
+            !is_unixfs_file_block(data)
+        } else {
+            hash_v0_unixfs(data) == expected
+        }
     } else {
         hash_v1(data) == expected
     }
@@ -557,6 +560,35 @@ mod tests {
             hash_v1(&pattern(CHUNK_SIZE * 3)),
             "bafybeicegnbn4hjmnntrkcxr2z2vc7cglx5xrfvbxbolwmknn7hgnre3ke"
         );
+    }
+
+    #[test]
+    fn cidv1_tree_edges_at_174_chunks() {
+        // The last one-level tree, and the first file that needs a second level.
+        assert_eq!(
+            hash_v1(&pattern(CHUNK_SIZE * MAX_CHILDREN)),
+            "bafybeihpe5snhzneq7xs53nivmsopto5lrogo3wjynauqylqeym5a3irbm"
+        );
+        assert_eq!(
+            hash_v1(&pattern(CHUNK_SIZE * MAX_CHILDREN + 1)),
+            "bafybeib4y7ghw2rq7bracc4xwtxrbzo7cfvagdpte2tmrkgwl6dyard3cm"
+        );
+    }
+
+    #[test]
+    fn empty_file_verifies_under_both_qm_forms() {
+        assert!(verify_hash(
+            b"",
+            "QmbFMke1KXqnYyBBWxB74N4c5SBnJMVAiMNRcGu6x1AwQH"
+        ));
+        assert!(verify_hash(
+            b"",
+            "QmdfTbBqBPQ7VNxZEYEj14VmRuZBkqFbiwReogJgS1zR1n"
+        ));
+        assert!(!verify_hash(
+            b"x",
+            "QmbFMke1KXqnYyBBWxB74N4c5SBnJMVAiMNRcGu6x1AwQH"
+        ));
     }
 
     #[test]

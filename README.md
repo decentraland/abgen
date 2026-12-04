@@ -127,7 +127,7 @@ restore it - it never fetches or re-downloads:
 | `ABGEN_OUT_ROOT` | `./data/ab-generator/out` | corpus root served + JIT write-back target (may start empty) |
 | `ABGEN_CATALYST_URL` | `http://127.0.0.1:5141/content` | content server (standalone: `https://peer.decentraland.org/content`) |
 | `ABGEN_CONTENT_DISK` | unset | optional local content-store root (disk-first client) |
-| `ABGEN_CACHE_DIR` | `./abgen-serve-cache` | JIT conversion cache (downloaded content lives in its `content-v2/`; the old `content/` is removed at startup; see Content integrity) |
+| `ABGEN_CACHE_DIR` | `./abgen-serve-cache` | JIT conversion cache (downloaded content lives in its `content-v2/`; the old `content/` is left in place and can be removed by hand; see Content integrity) |
 | `ABGEN_VERSION` | `v49` | advertised AB version |
 | `ABGEN_MANIFEST_CONTENT_SERVER_URL` | `https://peer.decentraland.org/content` | `contentServerUrl` stamped into manifests |
 | `ABGEN_ROOT` | repo root | root containing `template/` |
@@ -220,11 +220,17 @@ case: it accepts only `https` content servers with a public DNS name from its al
 
 The downloaded-content store is `content-v2/` under `ABGEN_CACHE_DIR`. Every file with a CID id in
 it was verified when written; a preview id's file is as the preview server or the operator's
-`--local` directory gave it. At startup the unverified `content/` directory of earlier versions is
-removed in the background (best effort, one log line; skipped when it is, contains or is inside the `--local` store).
+`--local` directory gave it. The `content/` directory of earlier versions is not read by this
+version and is never deleted or renamed automatically, because it can also be an operator's batch
+store, a `--local` root or a live store of another instance; when it exists, startup logs one line
+saying so, and it can be removed by hand when nothing else uses it.
 The `--local` / `ABGEN_CONTENT_ROOT` stores are directories the operator supplies: a file whose id
 is a canonical CID is checked before it is used or copied, any other id is taken as given
-(downloads into them are verified).
+(downloads into them are verified). A store that already holds content files (for example
+one filled by an earlier version) is reused by `worlds::fetch_to_store` without rechecking them.
+
+Not verified: in `abgen-corpus` collection mode the file-to-hash mapping and the wearable id come
+from the lambdas answer; the bytes are verified against the hashes, the mapping is not.
 
 ### Per-asset-type cache keys (recipes)
 `AB_VERSION` prefixes every space key, so bumping it orphans every bundle of every type at once —

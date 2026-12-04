@@ -127,16 +127,12 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_secs_f64(0.5 * 2f64.powi(attempt as i32))
 }
 
-/// An entity file fetched by its hash is that entity, so the hash fills in an id the
-/// file lacks or leaves empty (some deployments store `"id": ""`).
+/// An entity file fetched by its id and verified against it is that entity, so the id replaces
+/// whatever `id` the file carries (some deployments store `"id": ""`, and a file can name another
+/// id than the CID of its bytes). Every caller passes a verified id.
 pub(crate) fn ensure_entity_id(v: &mut serde_json::Value, id: &str) {
-    if v.get("id")
-        .and_then(|x| x.as_str())
-        .is_none_or(str::is_empty)
-    {
-        if let Some(obj) = v.as_object_mut() {
-            obj.insert("id".to_string(), serde_json::Value::String(id.to_string()));
-        }
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("id".to_string(), serde_json::Value::String(id.to_string()));
     }
 }
 
@@ -737,9 +733,9 @@ mod tests {
         let mut missing = serde_json::json!({"type": "scene"});
         ensure_entity_id(&mut missing, "bafyhash");
         assert_eq!(missing["id"], "bafyhash");
-        let mut present = serde_json::json!({"id": "bafyother"});
-        ensure_entity_id(&mut present, "bafyhash");
-        assert_eq!(present["id"], "bafyother");
+        let mut other = serde_json::json!({"id": "bafyother"});
+        ensure_entity_id(&mut other, "bafyhash");
+        assert_eq!(other["id"], "bafyhash");
     }
 
     #[test]
@@ -1094,6 +1090,23 @@ mod tests {
         );
         assert!(err.contains("does not match"), "{err}");
         assert!(CatalystClient::new(&base).resolve_scene(&id).is_err());
+    }
+
+    #[test]
+    fn the_verified_id_replaces_an_id_the_entity_file_carries() {
+        let doc = serde_json::json!({
+            "id": "bafkreib",
+            "type": "scene",
+            "pointers": ["0,0"],
+            "content": [],
+        })
+        .to_string()
+        .into_bytes();
+        let id = crate::content_hash::hash_v1(&doc);
+        let (base, _) = serve_routes(vec![(contents(&id), doc)]);
+        let client = CatalystClient::new(&base);
+        assert_eq!(client.fetch_entity(&id).unwrap().entity_id, id);
+        assert_eq!(client.resolve_scene(&id).unwrap().entity_id, id);
     }
 
     #[test]

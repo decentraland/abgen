@@ -420,6 +420,14 @@ mod tests {
         assert_eq!(entity["id"], id.as_str());
         assert_eq!(entity["type"], "scene");
 
+        let other = br#"{"id":"bafkreib","type":"scene","content":[]}"#.to_vec();
+        let other_id = crate::content_hash::hash_v1(&other);
+        let (host, _) =
+            crate::live::stub::serve_verified(vec![(format!("/contents/{other_id}"), 200, other)]);
+        let url = format!("http://{host}/contents/{other_id}");
+        let entity = entity_from_url(&url, &other_id, 5).unwrap();
+        assert_eq!(entity["id"], other_id.as_str());
+
         let (host, _) = crate::live::stub::serve_verified(vec![(
             format!("/contents/{id}"),
             200,

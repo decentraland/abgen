@@ -61,7 +61,12 @@ pub fn fetch_entity(
     entity_id: &str,
 ) -> Result<serde_json::Value> {
     let bytes = get_content(agent, content_server, entity_id)?;
-    Ok(serde_json::from_slice(&bytes)?)
+    let mut entity: serde_json::Value = serde_json::from_slice(&bytes)?;
+    // The verified id is the entity's, whatever `id` the file carries.
+    if let Some(object) = entity.as_object_mut() {
+        object.insert("id".to_string(), entity_id.into());
+    }
+    Ok(entity)
 }
 
 #[cfg(test)]
@@ -119,6 +124,11 @@ mod tests {
         let agent = agent();
         let entity = fetch_entity(&agent, &serve(doc.to_vec()), &id).unwrap();
         assert_eq!(entity["type"], "scene");
+
+        let other = br#"{"id":"bafkreib","type":"scene"}"#;
+        let other_id = abgen::content_hash::hash_v1(other);
+        let entity = fetch_entity(&agent, &serve(other.to_vec()), &other_id).unwrap();
+        assert_eq!(entity["id"], other_id.as_str());
 
         let forged = br#"{"type":"scene","pointers":["0,0"],"content":[{"file":"a","hash":"x"}]}"#;
         let err = fetch_entity(&agent, &serve(forged.to_vec()), &id)

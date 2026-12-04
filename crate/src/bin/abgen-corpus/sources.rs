@@ -252,6 +252,9 @@ pub(crate) fn fetch_ids_into_store(
     );
 }
 
+/// Downloads `cid` from `url` into the store once the bytes verify. The file-to-hash mapping (and
+/// the wearable id) in collection mode come from the lambdas answer and are not verified; only
+/// the bytes are.
 fn fetch_url_into_store(store: &LocalContentStore, url: &str, cid: &str) -> Result<bool> {
     if store.exists(cid) {
         return Ok(false);

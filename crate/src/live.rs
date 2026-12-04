@@ -1795,32 +1795,19 @@ fn prune_stale_bundles(
     }
 }
 
-/// Removes `<cache_root>/content`, the unverified content directory of earlier versions, on a
-/// background thread: best effort, never blocking startup, one log line. A directory that is
-/// the operator's `--local` store, or one nested with it, is left alone.
-fn remove_legacy_content(cache_root: &Path, local_root: Option<&str>) {
+/// Logs once when `<cache_root>/content` exists. That directory is never read, deleted or
+/// renamed here: it can also be an operator's batch store (`DEFAULT_CONTENT_ROOT`, filled by
+/// `abgen-corpus`), a `--local` root or a parent of one, or the live store of an instance still
+/// running an earlier version, and nothing tells those from this proxy's own earlier cache.
+fn note_legacy_content(cache_root: &Path) {
     let old = cache_root.join("content");
-    if !old.is_dir() {
-        return;
+    if old.is_dir() {
+        tracing::info!(
+            path = %old.display(),
+            "the proxy content store is content-v2; the content directory is not read by this \
+             version and can be removed by hand when nothing else uses it"
+        );
     }
-    // Left alone when it is the `--local` store, inside it, or contains it.
-    let overlaps = |a: &Path, b: &Path| {
-        let (a, b) = match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            (Ok(a), Ok(b)) => (a, b),
-            _ => (a.to_path_buf(), b.to_path_buf()),
-        };
-        a.starts_with(&b) || b.starts_with(&a)
-    };
-    if local_root.is_some_and(|local| overlaps(&old, Path::new(local))) {
-        return;
-    }
-    let spawned = std::thread::Builder::new()
-        .name("abgen-legacy-content".to_string())
-        .spawn(move || match std::fs::remove_dir_all(&old) {
-            Ok(()) => tracing::info!(path = %old.display(), "removed the unverified content cache of an earlier version"),
-            Err(e) => tracing::info!(path = %old.display(), error = %e, "could not fully remove the unverified content cache of an earlier version"),
-        });
-    drop(spawned);
 }
 
 fn build_id() -> String {
@@ -1922,9 +1909,9 @@ impl Proxy {
         // from a loopback preview server or the operator's `--local` directory, as given. Files
         // in the `content` directory of earlier versions were not verified and are never read,
         // so a cache directory that outlives an upgrade cannot feed a conversion bytes that were
-        // never checked. That directory is removed in the background (`remove_legacy_content`).
+        // never checked. That directory is left in place (`note_legacy_content`).
         let content = LocalContentStore::new(cache_root.join("content-v2"));
-        remove_legacy_content(&cache_root, cfg.local_root.as_deref());
+        note_legacy_content(&cache_root);
         let digests_dir = cache_root.join("content-digests");
         let bundle_dir = cache_root.join("bundles").join(&bid[..16.min(bid.len())]);
         let _ = std::fs::create_dir_all(&bundle_dir);
@@ -3457,7 +3444,7 @@ mod prune_tests {
     }
 
     #[test]
-    fn content_store_moves_to_content_v2_and_the_old_directory_is_removed() {
+    fn content_store_moves_to_content_v2_and_the_old_directory_is_left_alone() {
         let dir = temp_cache("v2-move");
         let old = dir.join("content");
         std::fs::create_dir_all(old.join("ab")).unwrap();
@@ -3470,58 +3457,7 @@ mod prune_tests {
         let proxy = Proxy::new(cfg);
         assert_eq!(proxy.cache_roots().0, dir.join("content-v2"));
         assert!(!proxy.content.exists("legacy"));
-        for _ in 0..100 {
-            if !old.exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        assert!(!old.exists(), "the old content directory is removed");
+        assert!(old.join("ab").join("legacy").exists());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_old_content_directory_is_kept_when_it_is_the_local_store() {
-        let dir = temp_cache("v2-keep");
-        let old = dir.join("content");
-        let local = LocalContentStore::new(&old);
-        local.write("qmkeep", b"operator file").unwrap();
-        let cfg = ProxyConfig {
-            catalyst_url: "http://127.0.0.1:9".to_string(),
-            cache_dir: dir.to_string_lossy().into_owned(),
-            local_root: Some(old.to_string_lossy().into_owned()),
-            ..Default::default()
-        };
-        let _proxy = Proxy::new(cfg);
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        assert!(local.exists("qmkeep"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    #[test]
-    fn the_old_content_directory_is_kept_when_nested_with_the_local_store() {
-        for (tag, inside) in [("v2-inside", true), ("v2-around", false)] {
-            let dir = temp_cache(tag);
-            let old = dir.join("content");
-            let store_dir = if inside {
-                old.join("store")
-            } else {
-                dir.clone()
-            };
-            let local = LocalContentStore::new(&store_dir);
-            local.write("qmkeep", b"operator file").unwrap();
-            std::fs::create_dir_all(&old).unwrap();
-            std::fs::write(old.join("marker"), b"x").unwrap();
-            let cfg = ProxyConfig {
-                catalyst_url: "http://127.0.0.1:9".to_string(),
-                cache_dir: dir.to_string_lossy().into_owned(),
-                local_root: Some(store_dir.to_string_lossy().into_owned()),
-                ..Default::default()
-            };
-            let _proxy = Proxy::new(cfg);
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            assert!(local.exists("qmkeep"), "{tag}");
-            assert!(old.join("marker").exists(), "{tag}");
-            let _ = std::fs::remove_dir_all(&dir);
-        }
     }
 }
