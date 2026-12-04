@@ -394,6 +394,10 @@ impl Proxy {
         &self.content
     }
 
+    /// Makes the content named by `hash` available in the content store. What is fetched from the
+    /// content server is verified against `hash` by `CatalystClient::fetch_content` before it is
+    /// written here; a file already here was written the same way (see `content-v2` in `new`).
+    /// The operator's own `--local` directory is read as given, like the client's local store.
     pub(crate) fn ensure_content(&self, hash: &str) -> Result<()> {
         if self.content.exists(hash) {
             if let Some(c) = self.jit() {
@@ -1884,7 +1888,11 @@ impl Proxy {
         let bid = build_id();
         let date = cfg.date.unwrap_or_else(|| iso_from_build_id(&bid));
         let cache_root = PathBuf::from(&cfg.cache_dir);
-        let content = LocalContentStore::new(cache_root.join("content"));
+        // `content-v2`: every file in it was verified against its CID when written (`ensure_content`,
+        // `refresh_entity_content`). Files in the `content` directory of earlier versions were
+        // not, and are never read, so a cache directory that outlives an upgrade cannot feed a
+        // conversion bytes that were never checked. Remove `content` to reclaim its space.
+        let content = LocalContentStore::new(cache_root.join("content-v2"));
         let digests_dir = cache_root.join("content-digests");
         let bundle_dir = cache_root.join("bundles").join(&bid[..16.min(bid.len())]);
         let _ = std::fs::create_dir_all(&bundle_dir);
@@ -2015,13 +2023,20 @@ pub mod stub {
         routes: Routes,
         delay: Option<(String, std::time::Duration)>,
     ) -> (String, Arc<Mutex<Vec<String>>>) {
-        let (host, seen, _) = serve_inner(routes, delay, None);
+        let (host, seen, _) = serve_inner(routes, delay, None, true);
+        (host, seen)
+    }
+
+    /// `serve`, but content fetched from it is checked against its CID like any real content
+    /// server's: for tests of the check itself.
+    pub fn serve_verified(routes: Routes) -> (String, Arc<Mutex<Vec<String>>>) {
+        let (host, seen, _) = serve_inner(routes, None, None, false);
         (host, seen)
     }
 
     pub fn serve_store(routes: Routes) -> (String, Arc<Mutex<Vec<String>>>, Store) {
         let store: Store = Arc::new(Mutex::new(std::collections::HashMap::new()));
-        let (host, seen, _) = serve_inner(routes, None, Some(store.clone()));
+        let (host, seen, _) = serve_inner(routes, None, Some(store.clone()), true);
         (host, seen, store)
     }
 
@@ -2029,9 +2044,14 @@ pub mod stub {
         routes: Routes,
         delay: Option<(String, std::time::Duration)>,
         store: Option<Store>,
+        trust_content: bool,
     ) -> (String, Arc<Mutex<Vec<String>>>, Option<Store>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        if trust_content {
+            // These servers carry fixtures under made-up ids; see `content_hash`.
+            crate::content_hash::trust_origin_in_tests(&format!("127.0.0.1:{}", addr.port()));
+        }
         let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let seen2 = seen.clone();
         let store2 = store.clone();

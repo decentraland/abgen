@@ -459,7 +459,7 @@ fn discover_city(opts: &Options) -> Result<Vec<Job>> {
     let mut jobs = Vec::new();
     let mut seen = HashSet::new();
     for chunk in pointers.chunks(CITY_DISCOVERY_BATCH) {
-        for scene in client.resolve_entities(chunk)? {
+        for scene in client.resolve_entities_unverified(chunk)? {
             if scene.entity_type == "scene" && seen.insert(scene.entity_id.clone()) {
                 jobs.push(Job {
                     entity_id: scene.entity_id,

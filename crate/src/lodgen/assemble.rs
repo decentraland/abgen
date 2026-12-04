@@ -25,7 +25,12 @@ pub fn fetch_cached(
 ) -> Result<Vec<u8>> {
     let cache_path = cache_dir.map(|dir| dir.join(&*crate::naming::fs_safe_component(hash)));
     if let Some(path) = &cache_path {
-        if let Ok(bytes) = std::fs::read(path) {
+        // A cached file is used only when it is the content its name says; otherwise it is a
+        // miss and the verified fetch below replaces it.
+        if let Some(bytes) = std::fs::read(path)
+            .ok()
+            .filter(|bytes| crate::content_hash::verify_hash(bytes, hash))
+        {
             client.record_cache_hit(bytes.len());
             return Ok(bytes);
         }

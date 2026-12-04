@@ -55,3 +55,13 @@ and `python3 crate/third_party/basisu/verify.py` checks them and replays the pat
 against the published digests. The test fixtures `crate/testdata/uastc_8.ktx2` and
 `uastc_6.ktx2` (8x8 and 6x6 UASTC gradients, `basisu -uastc -ktx2`) come from the same dcl-one
 change.
+
+## Content hashing
+
+`crate/src/content_hash.rs` recomputes the CID of fetched content (UnixFS CIDv0, raw-leaf and
+DAG-PB CIDv1) so that content addressed by a CID is verified before use. It is written from the
+public IPFS CID, multihash and UnixFS specifications and the Decentraland content-server
+convention (256 KiB chunks, balanced trees of at most 174 links), with no new dependency. Its test
+vectors are `ipfs add` output, the digests of the empty and `hello world` inputs, and trees of
+one, three and 175 chunks that match the `decentraland/dcl-one` hashing tests and an independent
+encoder.

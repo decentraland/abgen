@@ -296,6 +296,23 @@ impl CatalystClient {
         bail!("POST {} failed: {}", url, last.unwrap_or_default())
     }
 
+    /// A GET of content addressed by `content_hash`: the bytes are the content that CID names, or
+    /// an error naming the CID and the host. Every byte sequence that comes from a content
+    /// server by CID passes through here, so none is stored, cached or used unchecked.
+    fn get_verified(&self, url: &str, content_hash: &str) -> Result<Vec<u8>> {
+        let bytes = self.get_abs(url)?;
+        crate::content_hash::ensure_matches(&bytes, content_hash, url)?;
+        Ok(bytes)
+    }
+
+    /// The cached bytes of `content_hash`, when the file holds the content its name says. An
+    /// entry that does not (written before content was verified, or damaged) is a miss, and the
+    /// fetch that follows replaces it.
+    fn read_cached(path: &Path, content_hash: &str) -> Option<Vec<u8>> {
+        let bytes = std::fs::read(path).ok()?;
+        crate::content_hash::verify_hash(&bytes, content_hash).then_some(bytes)
+    }
+
     fn cache_path(&self, content_hash: &str) -> Option<PathBuf> {
         self.content_cache
             .as_ref()
@@ -308,7 +325,7 @@ impl CatalystClient {
                 .fetch(content_hash)
                 .map_err(|e| anyhow!("local content store has no CID {content_hash}: {e}"))
         } else {
-            self.get(&format!("/contents/{content_hash}"))
+            self.get_verified(&format!("{}/contents/{content_hash}", self.base), content_hash)
         };
         match primary {
             Ok(bytes) => {
@@ -319,7 +336,9 @@ impl CatalystClient {
             }
             Err(primary_err) => {
                 for base in &self.fallback_bases {
-                    if let Ok(bytes) = self.get_abs(&format!("{base}/contents/{content_hash}")) {
+                    if let Ok(bytes) =
+                        self.get_verified(&format!("{base}/contents/{content_hash}"), content_hash)
+                    {
                         return Ok(bytes);
                     }
                 }
@@ -337,7 +356,7 @@ impl CatalystClient {
     pub fn fetch_content(&self, content_hash: &str) -> Result<Vec<u8>> {
         let cache_path = self.cache_path(content_hash);
         if let Some(path) = &cache_path {
-            if let Ok(bytes) = std::fs::read(path) {
+            if let Some(bytes) = Self::read_cached(path, content_hash) {
                 self.record_cache_hit(bytes.len());
                 return Ok(bytes);
             }
@@ -346,7 +365,7 @@ impl CatalystClient {
             self.content_flights
                 .run_with_leader(content_hash.to_string(), || {
                     if let Some(path) = &cache_path {
-                        if let Ok(bytes) = std::fs::read(path) {
+                        if let Some(bytes) = Self::read_cached(path, content_hash) {
                             self.record_cache_hit(bytes.len());
                             return Some(Arc::new(Ok(Arc::new(bytes))));
                         }
@@ -355,7 +374,9 @@ impl CatalystClient {
                         .fetch_content_uncached(content_hash)
                         .map(Arc::new)
                         .map_err(|error| format!("{error:#}"));
-                    if let (Some(path), Ok(bytes)) = (&cache_path, &result) {
+                    // Bytes of a local store are not fetched from a content server and are not
+                    // copied into the cache, which only ever holds verified server content.
+                    if let (Some(path), Ok(bytes), None) = (&cache_path, &result, &self.local) {
                         if let Some(parent) = path.parent() {
                             let _ = std::fs::create_dir_all(parent);
                         }
@@ -471,6 +492,19 @@ impl CatalystClient {
         })
     }
 
+    /// The entity an `/entities/active` answer describes, read from its entity file instead.
+    /// The answer is a server's re-serialization, which no CID covers; the entity file served
+    /// at `/contents/<id>` is the bytes the id is the CID of, so the content mapping and metadata
+    /// that drive a conversion (and name its outputs) come from there, verified.
+    fn verified_entity(&self, answer: &serde_json::Value) -> Result<Scene> {
+        let id = answer
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| anyhow!("entity has no id"))?;
+        self.fetch_entity(id)
+    }
+
     pub fn fetch_active_entity_by_id(&self, entity_id: &str) -> Result<Scene> {
         let body = serde_json::json!({ "ids": [entity_id] });
         let raw = self.post_json("/entities/active", &body)?;
@@ -479,7 +513,17 @@ impl CatalystClient {
             .as_array()
             .ok_or_else(|| anyhow!("entities/active did not return an array"))?;
         match arr.first() {
-            Some(e) => Self::parse_entity(e),
+            Some(e) => {
+                let answered = e.get("id").and_then(|v| v.as_str());
+                if answered != Some(entity_id) {
+                    bail!(
+                        "entities/active on {} answered {} for id {entity_id}",
+                        self.base,
+                        answered.unwrap_or("an entity without an id")
+                    );
+                }
+                self.verified_entity(e)
+            }
             None => bail!(
                 "no active entity matched id {entity_id} on {} \
                  (likely a content CID or a stale/redeployed scene entity)",
@@ -488,17 +532,41 @@ impl CatalystClient {
         }
     }
 
-    pub fn resolve_entities(&self, pointers: &[String]) -> Result<Vec<Scene>> {
-        if pointers.is_empty() {
-            return Ok(Vec::new());
-        }
+    fn active_by_pointers(&self, pointers: &[String]) -> Result<Vec<serde_json::Value>> {
         let body = serde_json::json!({ "pointers": pointers });
         let raw = self.post_json("/entities/active", &body)?;
         let arr: serde_json::Value = serde_json::from_slice(&raw)?;
-        let arr = arr
-            .as_array()
-            .ok_or_else(|| anyhow!("entities/active did not return an array"))?;
-        arr.iter().map(Self::parse_entity).collect()
+        match arr {
+            serde_json::Value::Array(items) => Ok(items),
+            _ => bail!("entities/active did not return an array"),
+        }
+    }
+
+    /// The active entities at `pointers`, each read from its entity file and verified against
+    /// its id (see `verified_entity`). A mismatch fails the whole lookup.
+    pub fn resolve_entities(&self, pointers: &[String]) -> Result<Vec<Scene>> {
+        use rayon::prelude::*;
+        if pointers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let answers = self.active_by_pointers(pointers)?;
+        answers
+            .par_iter()
+            .map(|answer| self.verified_entity(answer))
+            .collect()
+    }
+
+    /// The active entities at `pointers` as the server describes them. For discovery only (which
+    /// ids exist, of which type): the answer is not covered by any CID, so nothing converted or
+    /// stored may be taken from it; use `resolve_entities` or `fetch_entity` for that.
+    pub fn resolve_entities_unverified(&self, pointers: &[String]) -> Result<Vec<Scene>> {
+        if pointers.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.active_by_pointers(pointers)?
+            .iter()
+            .map(Self::parse_entity)
+            .collect()
     }
 
     pub fn collection_member_urns(
@@ -545,26 +613,18 @@ impl CatalystClient {
         Ok(urns)
     }
 
+    /// The scene or entity `target` names: an entity id (its entity file, verified against the
+    /// id) or a pointer (the active entity there, read from its entity file by the id the server
+    /// answers with, verified against that id).
     pub fn resolve_scene(&self, target: &str) -> Result<Scene> {
-        let ent: serde_json::Value = if is_pointer(target) {
-            let body = serde_json::json!({ "pointers": [target.trim()] });
-            let raw = self.post_json("/entities/active", &body)?;
-            let arr: serde_json::Value = serde_json::from_slice(&raw)?;
-            let arr = arr
-                .as_array()
-                .ok_or_else(|| anyhow!("entities/active did not return an array"))?;
-            if arr.is_empty() {
+        if is_pointer(target) {
+            let answers = self.active_by_pointers(&[target.trim().to_string()])?;
+            let Some(first) = answers.first() else {
                 bail!("no active entity at pointer {:?}", target);
-            }
-            arr[0].clone()
-        } else {
-            let raw = self.fetch_content(target)?;
-            let mut ent: serde_json::Value = serde_json::from_slice(&raw)?;
-            ensure_entity_id(&mut ent, target);
-            ent
-        };
-
-        Self::parse_entity(&ent)
+            };
+            return self.verified_entity(first);
+        }
+        self.fetch_entity(target)
     }
 }
 
@@ -728,6 +788,10 @@ mod tests {
         let no_display = scene_with(&[("tex/a.png", "h1")], serde_json::json!({"display": "x"}));
         assert!(no_display.metadata_only_hashes().is_empty());
     }
+
+    /// The CIDv1 of the bytes `shared-payload`.
+    const SHARED_CID: &str = "bafkreieedxe7mkrgdnnmhsrp2hdkkeny2da4tro7ewsji6muycrek4vx24";
+
     #[test]
     fn read_through_cache_coalesces_concurrent_content_downloads() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -769,11 +833,11 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             threads.push(std::thread::spawn(move || {
                 barrier.wait();
-                client.fetch_content("payload").unwrap()
+                client.fetch_content(SHARED_CID).unwrap()
             }));
         }
         barrier.wait();
-        let key = "payload".to_string();
+        let key = SHARED_CID.to_string();
         while client.content_flights.waiter_count(&key) != 1 {
             std::thread::yield_now();
         }
@@ -785,9 +849,217 @@ mod tests {
         assert_eq!(stats.network_requests, 1);
         assert_eq!(stats.cache_hits, 1);
         assert_eq!(
-            std::fs::read(cache.join("payload")).unwrap(),
+            std::fs::read(cache.join(SHARED_CID)).unwrap(),
             b"shared-payload"
         );
         let _ = std::fs::remove_dir_all(cache);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "abgen-catalyst-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    type Seen = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A content server on a loopback port that answers each listed path with its bytes (200)
+    /// and anything else with 404. Not a trusted test origin, so every fetch is verified.
+    fn serve_routes(routes: Vec<(String, Vec<u8>)>) -> (String, Seen) {
+        let routes = routes
+            .into_iter()
+            .map(|(path, body)| (path, 200u16, body))
+            .collect();
+        let (host, seen) = crate::live::stub::serve_verified(routes);
+        (format!("http://{host}"), seen)
+    }
+
+    fn contents(cid: &str) -> String {
+        format!("/contents/{cid}")
+    }
+
+    #[test]
+    fn content_that_is_not_its_cid_is_refused_and_never_cached() {
+        let (base, seen) = serve_routes(vec![(contents(SHARED_CID), b"tampered".to_vec())]);
+        let cache = temp_dir("refuse");
+        let client = CatalystClient::new(&base).with_content_cache(Some(cache.clone()));
+        let err = format!("{:#}", client.fetch_content(SHARED_CID).unwrap_err());
+        assert!(err.contains(SHARED_CID), "{err}");
+        assert!(err.contains("127.0.0.1"), "{err}");
+        assert!(err.contains("does not match"), "{err}");
+        assert!(!cache.join(SHARED_CID).exists());
+        assert_eq!(seen.lock().unwrap().len(), 1, "a mismatch is not retried");
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[test]
+    fn matching_content_is_returned_and_cached() {
+        let (base, _) = serve_routes(vec![(contents(SHARED_CID), b"shared-payload".to_vec())]);
+        let cache = temp_dir("accept");
+        let client = CatalystClient::new(&base).with_content_cache(Some(cache.clone()));
+        assert_eq!(client.fetch_content(SHARED_CID).unwrap(), b"shared-payload");
+        assert_eq!(
+            std::fs::read(cache.join(SHARED_CID)).unwrap(),
+            b"shared-payload"
+        );
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[test]
+    fn a_cache_entry_that_is_not_its_cid_is_replaced_by_a_verified_fetch() {
+        let (base, seen) = serve_routes(vec![(contents(SHARED_CID), b"shared-payload".to_vec())]);
+        let cache = temp_dir("stale");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join(SHARED_CID), b"written before verification").unwrap();
+        let client = CatalystClient::new(&base).with_content_cache(Some(cache.clone()));
+        assert_eq!(client.fetch_content(SHARED_CID).unwrap(), b"shared-payload");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(
+            std::fs::read(cache.join(SHARED_CID)).unwrap(),
+            b"shared-payload"
+        );
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[test]
+    fn a_fallback_server_is_tried_after_a_mismatch_and_must_match_too() {
+        let (bad, _) = serve_routes(vec![(contents(SHARED_CID), b"tampered".to_vec())]);
+        let (good, _) = serve_routes(vec![(contents(SHARED_CID), b"shared-payload".to_vec())]);
+        let client = CatalystClient::new(&bad).with_fallback_base(good);
+        assert_eq!(client.fetch_content(SHARED_CID).unwrap(), b"shared-payload");
+
+        let (also_bad, _) = serve_routes(vec![(contents(SHARED_CID), b"other".to_vec())]);
+        let client = CatalystClient::new(&bad).with_fallback_base(also_bad);
+        assert!(client.fetch_content(SHARED_CID).is_err());
+    }
+
+    #[test]
+    fn ids_that_are_not_canonical_cids_are_refused() {
+        let (base, _) = serve_routes(vec![("/contents/payload".to_string(), b"x".to_vec())]);
+        let err = format!("{:#}", CatalystClient::new(&base).fetch_content("payload").unwrap_err());
+        assert!(err.contains("is not a CID"), "{err}");
+    }
+
+    #[test]
+    fn empty_and_multi_chunk_content_verify_against_their_cids() {
+        let empty_cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        let chunked_cid = "bafybeihf7ftuntt5xwvfml2yod5uvp4yzgybf3ocdtlb4orpkpfw4bp5z4";
+        let chunked = vec![0x42u8; 300_000];
+        let mut flipped = chunked.clone();
+        flipped[270_000] ^= 1;
+        let (base, _) = serve_routes(vec![
+            (contents(empty_cid), Vec::new()),
+            (contents(chunked_cid), chunked.clone()),
+        ]);
+        let client = CatalystClient::new(&base);
+        assert_eq!(client.fetch_content(empty_cid).unwrap(), Vec::<u8>::new());
+        assert_eq!(client.fetch_content(chunked_cid).unwrap(), chunked);
+
+        let (base, _) = serve_routes(vec![
+            (contents(empty_cid), b"not empty".to_vec()),
+            (contents(chunked_cid), flipped),
+        ]);
+        let client = CatalystClient::new(&base);
+        assert!(client.fetch_content(empty_cid).is_err());
+        assert!(client.fetch_content(chunked_cid).is_err());
+    }
+
+    fn entity_file(content_hash: &str) -> Vec<u8> {
+        serde_json::json!({
+            "type": "scene",
+            "pointers": ["0,0"],
+            "content": [{"file": "a.glb", "hash": content_hash}],
+            "metadata": {"main": "a.glb"},
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn an_entity_file_that_is_not_its_id_fails_the_lookup() {
+        let doc = entity_file("bafkreia");
+        let id = crate::content_hash::hash_v1(&doc);
+        let (base, _) = serve_routes(vec![(contents(&id), doc.clone())]);
+        let scene = CatalystClient::new(&base).fetch_entity(&id).unwrap();
+        assert_eq!(scene.entity_id, id);
+        assert_eq!(scene.content[0].hash, "bafkreia");
+
+        let forged = entity_file("bafkreievil");
+        let (base, _) = serve_routes(vec![(contents(&id), forged)]);
+        let err = format!("{:#}", CatalystClient::new(&base).fetch_entity(&id).unwrap_err());
+        assert!(err.contains("does not match"), "{err}");
+        assert!(CatalystClient::new(&base).resolve_scene(&id).is_err());
+    }
+
+    #[test]
+    fn a_pointer_answer_is_rebuilt_from_the_verified_entity_file() {
+        let doc = entity_file("bafkreigood");
+        let id = crate::content_hash::hash_v1(&doc);
+        let answer = |content_hash: &str| {
+            serde_json::json!([{
+                "id": id,
+                "type": "scene",
+                "pointers": ["0,0"],
+                "content": [{"file": "a.glb", "hash": content_hash}],
+                "metadata": {"main": "other.glb"},
+            }])
+            .to_string()
+            .into_bytes()
+        };
+        let (base, _) = serve_routes(vec![
+            ("/entities/active".to_string(), answer("bafkreiswapped")),
+            (contents(&id), doc),
+        ]);
+        let client = CatalystClient::new(&base);
+        for scene in [
+            client.resolve_scene("0,0").unwrap(),
+            client.fetch_active_entity_by_id(&id).unwrap(),
+            client.resolve_entities(&["0,0".to_string()]).unwrap().remove(0),
+        ] {
+            assert_eq!(scene.entity_id, id);
+            assert_eq!(scene.content[0].hash, "bafkreigood");
+            assert_eq!(scene.metadata["main"], "a.glb");
+        }
+        // Discovery alone reports what the server says, and is never a conversion input.
+        let listed = client.resolve_entities_unverified(&["0,0".to_string()]).unwrap();
+        assert_eq!(listed[0].content[0].hash, "bafkreiswapped");
+    }
+
+    #[test]
+    fn a_pointer_answer_whose_entity_file_does_not_match_its_id_fails() {
+        let id = crate::content_hash::hash_v1(&entity_file("bafkreigood"));
+        let answer = serde_json::json!([{"id": id, "type": "scene", "pointers": ["0,0"]}]);
+        let (base, _) = serve_routes(vec![
+            ("/entities/active".to_string(), answer.to_string().into_bytes()),
+            (contents(&id), entity_file("bafkreievil")),
+        ]);
+        let client = CatalystClient::new(&base);
+        assert!(client.resolve_scene("0,0").is_err());
+        assert!(client.fetch_active_entity_by_id(&id).is_err());
+        assert!(client.resolve_entities(&["0,0".to_string()]).is_err());
+    }
+
+    #[test]
+    fn an_active_answer_for_another_id_is_refused() {
+        let doc = entity_file("bafkreigood");
+        let id = crate::content_hash::hash_v1(&doc);
+        let other = crate::content_hash::hash_v1(&entity_file("bafkreiother"));
+        let answer = serde_json::json!([{"id": other, "type": "scene"}]);
+        let (base, _) = serve_routes(vec![
+            ("/entities/active".to_string(), answer.to_string().into_bytes()),
+            (contents(&other), entity_file("bafkreiother")),
+        ]);
+        let err = format!(
+            "{:#}",
+            CatalystClient::new(&base)
+                .fetch_active_entity_by_id(&id)
+                .unwrap_err()
+        );
+        assert!(err.contains("answered"), "{err}");
     }
 }

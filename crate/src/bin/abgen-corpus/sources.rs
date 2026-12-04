@@ -267,6 +267,7 @@ fn fetch_url_into_store(store: &LocalContentStore, url: &str, cid: &str) -> Resu
         .limit(512 * 1024 * 1024)
         .read_to_vec()
         .with_context(|| format!("read {url}"))?;
+    abgen::content_hash::ensure_matches(&body, cid, url)?;
     store.write(cid, &body)?;
     Ok(true)
 }
