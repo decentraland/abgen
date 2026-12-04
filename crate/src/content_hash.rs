@@ -17,7 +17,7 @@
 //! crate's own SHA-256.
 
 use crate::hashes::sha256;
-use anyhow::{bail, Result};
+use anyhow::Result;
 
 /// Bytes of file data in one UnixFS leaf.
 const CHUNK_SIZE: usize = 262_144;
@@ -336,15 +336,22 @@ pub fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// The one place preview ids are decided. A preview id (`b64-...`, a path on a local preview
-/// server, not a CID) names no content, so it is accepted unverified only when `host` is this
+/// The one place preview ids are decided. A preview id (`b64-` and base64, a path on a local
+/// preview server, not a CID) names no content, so it is accepted unverified only when `host` is this
 /// machine; from any other host it is refused. A canonical CID is never decided here: it is
 /// always verified. A catalyst on a loopback address is covered by the same rule: it serves
 /// no preview ids, since a deployment's content hashes are CIDs. A preview server reached by
 /// another address (a container host address, `host.docker.internal`) is refused.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn preview_id_accepted(id: &str, host: &str) -> bool {
-    crate::naming::is_content_versioned_id(id) && is_loopback_host(host)
+    let Some(rest) = id.strip_prefix("b64-") else {
+        return false;
+    };
+    let base64 = !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+    base64 && crate::gltf::base64_decode(rest).is_some() && is_loopback_host(host)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -382,6 +389,25 @@ pub(crate) fn trust_origin_in_tests(origin: &str) {
         .push(origin.to_string());
 }
 
+/// Content that is not what its id names, or an id that names no content: the typed error of
+/// `ensure_matches`, which callers find with `downcast_ref` through an `anyhow` chain.
+#[derive(Debug)]
+pub struct ContentMismatch(String);
+
+impl ContentMismatch {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl std::fmt::Display for ContentMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ContentMismatch {}
+
 /// Ok when `data`, fetched from `source_url`, is the content `cid` names. A mismatch is an
 /// error naming the CID and the host; the caller drops the bytes.
 pub fn ensure_matches(data: &[u8], cid: &str, source_url: &str) -> Result<()> {
@@ -400,19 +426,21 @@ pub fn ensure_matches(data: &[u8], cid: &str, source_url: &str) -> Result<()> {
         if preview_id_accepted(cid, url_host(source_url)) {
             return Ok(());
         }
-        bail!(
+        return Err(ContentMismatch::new(format!(
             "content id {cid:?} from {} is not a CID (Qm... or ba...); refusing its bytes",
             url_host(source_url)
-        );
+        ))
+        .into());
     }
     if verify_hash(data, cid) {
         return Ok(());
     }
-    bail!(
+    Err(ContentMismatch::new(format!(
         "content {cid} from {} does not match its CID ({} bytes received); refusing it",
         url_host(source_url),
         data.len()
-    )
+    ))
+    .into())
 }
 
 #[cfg(test)]
@@ -720,13 +748,17 @@ mod tests {
     #[test]
     fn preview_ids_are_accepted_only_from_loopback() {
         let preview = "b64-L3MvbS5nbGIAMTIzLWhvc3Q=";
+        // A scene id of an SDK preview: base64 of `path-machineId`, no NUL inside.
+        let scene = "b64-L3Byb2plY3RzL3NjZW5lLTEyMzQ1";
+        assert!(preview_id_accepted(scene, "localhost:8000"));
+        assert!(!preview_id_accepted(scene, "peer.example"));
+        assert!(!preview_id_accepted("b64-!!!not base64!!!", "127.0.0.1"));
         assert!(preview_id_accepted(preview, "127.0.0.1:8000"));
         assert!(preview_id_accepted(preview, "localhost:8000"));
         assert!(!preview_id_accepted(preview, "peer.example"));
         assert!(!preview_id_accepted(preview, "10.0.0.5:8000"));
         // Not a preview id, whatever the host.
         assert!(!preview_id_accepted("payload", "127.0.0.1"));
-        assert!(!preview_id_accepted("b64-cC1o", "127.0.0.1"));
         // The rule is in `ensure_matches`: a canonical CID is verified from loopback too.
         let cid = "bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e";
         assert!(ensure_matches(b"tampered", cid, "http://127.0.0.1:1/contents/x").is_err());

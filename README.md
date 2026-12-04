@@ -209,17 +209,19 @@ it was found by pointer; the `/entities/active` answer only supplies the id. In 
 lookup (wearable collections) a member whose entity file is missing or does not match is skipped
 with a warning, so its pointers come back unresolved.
 
-Preview ids (`b64-...`, paths on a local preview server) are not CIDs. They are accepted
+Preview ids (`b64-` followed by base64, paths on a local preview server) are not CIDs. They are accepted
 unverified only when the server they come from is this machine (`localhost`, 127.0.0.0/8, `::1`),
 and refused from any other host, so a preview server reached through a container host address is
-refused too. A canonical CID is verified from every host, loopback included.
+refused too. A canonical CID is verified from every host, loopback included. A preview
+entity found by pointer is used as the loopback server answered it (it has no entity file to
+check); a CID entity is always rebuilt from its verified file.
 Any other id that is not a `Qm...`/`ba...` CID is refused. The Lambda cannot take the loopback
 case: it accepts only `https` content servers with a public DNS name from its allowlist.
 
 The downloaded-content store is `content-v2/` under `ABGEN_CACHE_DIR`. Every file with a CID id in
 it was verified when written; a preview id's file is as the preview server or the operator's
 `--local` directory gave it. At startup the unverified `content/` directory of earlier versions is
-removed in the background (best effort, one log line; skipped when it is the `--local` store).
+removed in the background (best effort, one log line; skipped when it is, contains or is inside the `--local` store).
 The `--local` / `ABGEN_CONTENT_ROOT` stores are directories the operator supplies: a file whose id
 is a canonical CID is checked before it is used or copied, any other id is taken as given
 (downloads into them are verified).

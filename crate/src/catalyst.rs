@@ -167,7 +167,38 @@ pub struct CatalystClient {
     content_flights: Arc<crate::singleflight::Group<String, ContentFlightResult>>,
 }
 
-type ContentFlightResult = Option<Arc<std::result::Result<Arc<Vec<u8>>, String>>>;
+/// A failed content fetch as the coalesced waiters see it: the rendered error, and whether it
+/// was a definite answer about the content itself (see `is_unverifiable`), which the rendering
+/// would otherwise lose.
+struct FlightError {
+    message: String,
+    unverifiable: bool,
+}
+
+type ContentFlightResult = Option<Arc<std::result::Result<Arc<Vec<u8>>, FlightError>>>;
+
+/// A content server or local store has nothing at the id (HTTP 404, or no such local file).
+#[derive(Debug)]
+struct Absent(String);
+
+impl std::fmt::Display for Absent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Absent {}
+
+/// Whether `error` says the content is absent or is not what its id names, as opposed to a
+/// failure to ask (timeout, 5xx, transport).
+fn is_unverifiable(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<Absent>().is_some()
+            || cause
+                .downcast_ref::<crate::content_hash::ContentMismatch>()
+                .is_some()
+    })
+}
 
 impl CatalystClient {
     pub fn new(base_url: &str) -> Self {
@@ -251,7 +282,7 @@ impl CatalystClient {
                 }
                 Err(ureq::Error::StatusCode(code)) => {
                     if code == 404 {
-                        bail!("404 {}", url);
+                        return Err(Absent(format!("404 {url}")).into());
                     }
                     last = Some(format!("HTTP {code}"));
                 }
@@ -323,14 +354,19 @@ impl CatalystClient {
         let primary = if let Some(store) = &self.local {
             store
                 .fetch(content_hash)
-                .map_err(|e| anyhow!("local content store has no CID {content_hash}: {e}"))
+                .map_err(|e| {
+                    anyhow::Error::new(Absent(format!(
+                        "local content store has no CID {content_hash}: {e}"
+                    )))
+                })
                 .and_then(|bytes| {
                     if crate::content_hash::local_bytes_ok(&bytes, content_hash) {
                         Ok(bytes)
                     } else {
-                        Err(anyhow!(
+                        Err(crate::content_hash::ContentMismatch::new(format!(
                             "local content store file for {content_hash} does not match its CID"
                         ))
+                        .into())
                     }
                 })
         } else {
@@ -385,10 +421,18 @@ impl CatalystClient {
                     let result = self
                         .fetch_content_uncached(content_hash)
                         .map(Arc::new)
-                        .map_err(|error| format!("{error:#}"));
+                        .map_err(|error| FlightError {
+                            unverifiable: is_unverifiable(&error),
+                            message: format!("{error:#}"),
+                        });
                     // Bytes of a local store are not fetched from a content server and are not
-                    // copied into the cache, which only ever holds verified server content.
-                    if let (Some(path), Ok(bytes), None) = (&cache_path, &result, &self.local) {
+                    // copied into the cache, which only ever holds verified server content:
+                    // an id that is not a canonical CID is never read back (`read_cached`), so
+                    // it is not written either.
+                    let cacheable = crate::content_hash::is_canonical_cid(content_hash);
+                    if let (true, Some(path), Ok(bytes), None) =
+                        (cacheable, &cache_path, &result, &self.local)
+                    {
                         if let Some(parent) = path.parent() {
                             let _ = std::fs::create_dir_all(parent);
                         }
@@ -407,7 +451,10 @@ impl CatalystClient {
                 }
                 Ok(bytes.as_ref().clone())
             }
-            Err(error) => Err(anyhow!(error.clone())),
+            Err(error) if error.unverifiable => Err(anyhow::Error::new(
+                crate::content_hash::ContentMismatch::new(error.message.clone()),
+            )),
+            Err(error) => Err(anyhow!(error.message.clone())),
         }
     }
 
@@ -514,6 +561,17 @@ impl CatalystClient {
             .and_then(|v| v.as_str())
             .filter(|id| !id.is_empty())
             .ok_or_else(|| anyhow!("entity has no id"))?;
+        // A preview server's entity has a preview id, which names no file; its answer is used
+        // as given, from a loopback server only (`content_hash::preview_id_accepted`). A
+        // canonical CID entity is always rebuilt from its verified file.
+        if !crate::content_hash::is_canonical_cid(id)
+            && crate::content_hash::preview_id_accepted(
+                id,
+                crate::content_hash::url_host(&self.base),
+            )
+        {
+            return Self::parse_entity(answer);
+        }
         self.fetch_entity(id)
     }
 
@@ -555,31 +613,39 @@ impl CatalystClient {
     }
 
     /// The active entities at `pointers`, each read from its entity file and verified against
-    /// its id (see `verified_entity`). A member whose entity file is missing or does not match
-    /// its id is skipped with a warning naming the id and the host, and the others are returned:
-    /// its pointers are then absent from the result, as for a pointer nothing is deployed at.
+    /// its id (see `verified_entity`). A member whose entity file is absent (HTTP 404) or does not
+    /// verify (a mismatch, or an id that is not a CID) is skipped with a warning naming the id
+    /// and the host, and the others are returned: its pointers are then absent from the result,
+    /// as for a pointer nothing is deployed at. Any other failure (timeout, 5xx, transport)
+    /// fails the call, as a failed lookup does.
     pub fn resolve_entities(&self, pointers: &[String]) -> Result<Vec<Scene>> {
         use rayon::prelude::*;
         if pointers.is_empty() {
             return Ok(Vec::new());
         }
         let answers = self.active_by_pointers(pointers)?;
-        Ok(answers
+        let members: Vec<Result<Option<Scene>>> = answers
             .par_iter()
-            .filter_map(|answer| match self.verified_entity(answer) {
-                Ok(scene) => Some(scene),
-                Err(e) => {
+            .map(|answer| match self.verified_entity(answer) {
+                Ok(scene) => Ok(Some(scene)),
+                Err(e) if is_unverifiable(&e) => {
                     let id = answer.get("id").and_then(|v| v.as_str()).unwrap_or("?");
                     tracing::warn!(
                         entity = %id,
                         host = %crate::content_hash::url_host(&self.base),
                         error = %format!("{e:#}"),
-                        "entity skipped: its entity file could not be verified"
+                        "entity skipped: its entity file is absent or does not verify"
                     );
-                    None
+                    Ok(None)
                 }
+                Err(e) => Err(e),
             })
-            .collect())
+            .collect();
+        let mut scenes = Vec::with_capacity(members.len());
+        for member in members {
+            scenes.extend(member?);
+        }
+        Ok(scenes)
     }
 
     /// The active entities at `pointers` as the server describes them. For discovery only (which
@@ -1164,5 +1230,89 @@ mod tests {
                 .unwrap_err()
         );
         assert!(err.contains("answered"), "{err}");
+    }
+    #[test]
+    fn resolve_entities_skips_404_and_mismatch_but_fails_on_a_server_error() {
+        let good_doc = entity_file("bafkreigood");
+        let good = crate::content_hash::hash_v1(&good_doc);
+        let forged = crate::content_hash::hash_v1(&entity_file("bafkreiwanted"));
+        let absent = crate::content_hash::hash_v1(&entity_file("bafkreiabsent"));
+        let broken = crate::content_hash::hash_v1(&entity_file("bafkreibroken"));
+        let answer = |ids: &[&String]| {
+            let members: Vec<serde_json::Value> = ids
+                .iter()
+                .map(|id| serde_json::json!({"id": id, "type": "wearable"}))
+                .collect();
+            serde_json::Value::Array(members).to_string().into_bytes()
+        };
+        let routes = |ids: &[&String]| {
+            vec![
+                ("/entities/active".to_string(), 200u16, answer(ids)),
+                (contents(&forged), 200, entity_file("bafkreievil")),
+                (contents(&good), 200, good_doc.clone()),
+                (contents(&broken), 503, Vec::new()),
+            ]
+        };
+        let pointers = ["urn:x".to_string()];
+
+        let (host, _) = crate::live::stub::serve_verified(routes(&[&forged, &good, &absent]));
+        let got = CatalystClient::new(&format!("http://{host}"))
+            .resolve_entities(&pointers)
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].entity_id, good);
+
+        let (host, _) = crate::live::stub::serve_verified(routes(&[&good, &broken]));
+        let err = CatalystClient::new(&format!("http://{host}")).resolve_entities(&pointers);
+        assert!(
+            err.is_err(),
+            "a 503 is a failed lookup, not a skipped member"
+        );
+    }
+
+    #[test]
+    fn a_preview_scene_resolves_by_pointer_from_loopback_without_an_entity_file() {
+        // An SDK preview's id: base64 of a path and machine id, no NUL inside.
+        let id = "b64-L3Byb2plY3RzL3NjZW5lLTEyMzQ1";
+        let answer = serde_json::json!([{
+            "id": id,
+            "type": "scene",
+            "pointers": ["0,0"],
+            "content": [{"file": "main.js", "hash": "b64-L3Byb2plY3RzL21haW4uanM"}],
+            "metadata": {"main": "main.js"},
+        }]);
+        let (base, seen) = serve_routes(vec![(
+            "/entities/active".to_string(),
+            answer.to_string().into_bytes(),
+        )]);
+        let client = CatalystClient::new(&base);
+        for scene in [
+            client.resolve_scene("0,0").unwrap(),
+            client
+                .resolve_entities(&["0,0".to_string()])
+                .unwrap()
+                .remove(0),
+        ] {
+            assert_eq!(scene.entity_id, id);
+            assert_eq!(scene.content[0].hash, "b64-L3Byb2plY3RzL21haW4uanM");
+        }
+        assert!(seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|l| !l.contains("/contents/")));
+    }
+
+    #[test]
+    fn a_preview_id_is_not_written_to_the_content_cache() {
+        let preview = "b64-L3Byb2plY3RzL21haW4uanM";
+        let (base, seen) = serve_routes(vec![(contents(preview), b"preview file".to_vec())]);
+        let cache = temp_dir("preview-cache");
+        let client = CatalystClient::new(&base).with_content_cache(Some(cache.clone()));
+        assert_eq!(client.fetch_content(preview).unwrap(), b"preview file");
+        assert_eq!(client.fetch_content(preview).unwrap(), b"preview file");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(!cache.join(preview).exists());
+        let _ = std::fs::remove_dir_all(cache);
     }
 }

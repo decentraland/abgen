@@ -1797,17 +1797,21 @@ fn prune_stale_bundles(
 
 /// Removes `<cache_root>/content`, the unverified content directory of earlier versions, on a
 /// background thread: best effort, never blocking startup, one log line. A directory that is
-/// the operator's `--local` store is left alone.
+/// the operator's `--local` store, or one nested with it, is left alone.
 fn remove_legacy_content(cache_root: &Path, local_root: Option<&str>) {
     let old = cache_root.join("content");
     if !old.is_dir() {
         return;
     }
-    let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
+    // Left alone when it is the `--local` store, inside it, or contains it.
+    let overlaps = |a: &Path, b: &Path| {
+        let (a, b) = match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => (a, b),
+            _ => (a.to_path_buf(), b.to_path_buf()),
+        };
+        a.starts_with(&b) || b.starts_with(&a)
     };
-    if local_root.is_some_and(|local| same(&old, Path::new(local))) {
+    if local_root.is_some_and(|local| overlaps(&old, Path::new(local))) {
         return;
     }
     let spawned = std::thread::Builder::new()
@@ -3492,5 +3496,32 @@ mod prune_tests {
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(local.exists("qmkeep"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn the_old_content_directory_is_kept_when_nested_with_the_local_store() {
+        for (tag, inside) in [("v2-inside", true), ("v2-around", false)] {
+            let dir = temp_cache(tag);
+            let old = dir.join("content");
+            let store_dir = if inside {
+                old.join("store")
+            } else {
+                dir.clone()
+            };
+            let local = LocalContentStore::new(&store_dir);
+            local.write("qmkeep", b"operator file").unwrap();
+            std::fs::create_dir_all(&old).unwrap();
+            std::fs::write(old.join("marker"), b"x").unwrap();
+            let cfg = ProxyConfig {
+                catalyst_url: "http://127.0.0.1:9".to_string(),
+                cache_dir: dir.to_string_lossy().into_owned(),
+                local_root: Some(store_dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            let _proxy = Proxy::new(cfg);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(local.exists("qmkeep"), "{tag}");
+            assert!(old.join("marker").exists(), "{tag}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
