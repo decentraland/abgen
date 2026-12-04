@@ -1726,7 +1726,8 @@ mod tests {
             model
                 .log
                 .iter()
-                .any(|l| l.starts_with("placement 1 hcube") && l.contains("skipped zero scale")),
+                .any(|l| l.starts_with(&format!("placement 1 {hcube}"))
+                    && l.contains("skipped zero scale")),
             "{:?}",
             model.log
         );
