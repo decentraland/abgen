@@ -850,15 +850,32 @@ impl Proxy {
         let standalone_skybox = is_image && ctx.is_skybox_image(&file);
 
         let content_by_file = &ctx.content_by_file;
+        // Dependencies the entity lists that could not be fetched; any of them fails the build.
+        let missing_deps: std::sync::Mutex<Vec<(String, String, String)>> =
+            std::sync::Mutex::new(Vec::new());
         let resolve_fn = |uri: &str| -> Option<Vec<u8>> {
             let h = naming::uri_content_hash(uri, &file, content_by_file)?;
+            let mut cause = String::new();
             if let Err(e) = self.ensure_content(h) {
                 eprintln!("warn: resolve {uri} (hash {h}): {e:#}");
+                cause = format!("{e:#}");
             }
-            self.content.fetch(h).ok().or_else(|| {
-                let _ = self.ensure_content(h);
+            let bytes = self.content.fetch(h).ok().or_else(|| {
+                if let Err(e) = self.ensure_content(h) {
+                    cause = format!("{e:#}");
+                }
                 self.content.fetch(h).ok()
-            })
+            });
+            if bytes.is_none() {
+                if cause.is_empty() {
+                    cause = "content store has no bytes for it".to_string();
+                }
+                missing_deps
+                    .lock()
+                    .unwrap()
+                    .push((uri.to_string(), h.clone(), cause));
+            }
+            bytes
         };
         let resolve: crate::gltf::Resolve = if !content_by_file.is_empty() {
             Some(&resolve_fn)
@@ -903,6 +920,21 @@ impl Proxy {
         let started = std::time::Instant::now();
         let outcome = crate::regen::guard(|| build_bundle(&glb, bundle_name, hash, &opts));
         let ms = started.elapsed().as_millis() as u64;
+
+        let missing = std::mem::take(&mut *missing_deps.lock().unwrap());
+        let outcome = match outcome {
+            Ok(_) if !missing.is_empty() => {
+                let list = missing
+                    .iter()
+                    .map(|(uri, h, cause)| format!("{uri} (hash {h}): {cause}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                Err(anyhow!(
+                    "{file} (hash {hash}): dependency not fetched: {list}"
+                ))
+            }
+            other => other,
+        };
 
         let (result_label, out_bytes) = match &outcome {
             Ok(a) => ("ok", a.data.len()),
@@ -3422,6 +3454,89 @@ mod prune_tests {
         assert!(err.contains("does not match"), "{err}");
         assert!(!proxy.content.exists(&bad));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A one-triangle glTF whose only image is an external `tex1.png`.
+    const GLTF_WITH_IMAGE: &str = r#"{"asset":{"version":"2.0"},
+        "scene":0,"scenes":[{"nodes":[0]}],
+        "nodes":[{"mesh":0,"name":"tri"}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],
+        "accessors":[
+          {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+          {"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}],
+        "bufferViews":[
+          {"buffer":0,"byteOffset":0,"byteLength":36},
+          {"buffer":0,"byteOffset":36,"byteLength":6}],
+        "buffers":[{"byteLength":42,"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAABAAIA"}],
+        "images":[{"uri":"tex1.png"}]}"#;
+
+    /// Builds `models/a.gltf` (hash `GHASH`) in an entity whose content is `extra`, with the
+    /// glTF in the local store and nothing else: no texture bytes anywhere.
+    fn build_gltf_with_image(tag: &str, extra: &[(&str, &str)]) -> Result<Vec<u8>> {
+        let cache_dir = temp_cache(tag);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let local_dir = cache_dir.join("src-local");
+        let local = LocalContentStore::new(&local_dir);
+        local.write("GHASH", GLTF_WITH_IMAGE.as_bytes()).unwrap();
+
+        let mut content = vec![crate::catalyst::ContentEntry {
+            file: "models/a.gltf".into(),
+            hash: "GHASH".into(),
+        }];
+        for (file, hash) in extra {
+            content.push(crate::catalyst::ContentEntry {
+                file: (*file).into(),
+                hash: (*hash).into(),
+            });
+        }
+        let content_by_file: HashMap<String, String> = content
+            .iter()
+            .map(|c| (c.file.to_lowercase(), c.hash.clone()))
+            .collect();
+        let ctx = EntityCtx {
+            scene: Scene {
+                entity_id: "bafkentity".into(),
+                entity_type: "scene".into(),
+                pointers: vec![],
+                content,
+                metadata: serde_json::Value::Null,
+            },
+            content_by_file: content_by_file.clone(),
+            scan: scan_entity(&local, &content_by_file, &UriCache::new()),
+            deps_digests: HashMap::new(),
+            undeployed_dep_glbs: std::collections::HashSet::new(),
+            prefetch_handles: Mutex::new(Vec::new()),
+        };
+        let proxy = Proxy::new(ProxyConfig {
+            catalyst_url: "http://127.0.0.1:9".to_string(),
+            local_root: Some(local_dir.to_string_lossy().into_owned()),
+            cache_dir: cache_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let out = proxy.build(&ctx, "GHASH_windows");
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        out
+    }
+
+    #[test]
+    fn a_listed_dependency_that_cannot_be_fetched_fails_the_build() {
+        let err = build_gltf_with_image("dep-missing", &[("models/tex1.png", "ThashONE")])
+            .expect_err("the texture is in the entity but its bytes are unavailable");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("models/a.gltf")
+                && msg.contains("GHASH")
+                && msg.contains("tex1.png")
+                && msg.contains("ThashONE"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_dependency_the_entity_does_not_list_still_builds() {
+        let built = build_gltf_with_image("dep-unlisted", &[]).expect("not a failure");
+        assert!(!built.is_empty());
     }
 
     #[test]

@@ -153,7 +153,7 @@ fn is_public_dns_name(host: &str) -> bool {
         })
 }
 
-fn normalize_content_server(url: &str) -> String {
+pub fn normalize_content_server(url: &str) -> String {
     let trimmed = url.trim_end_matches('/');
     trimmed
         .strip_suffix("/contents")

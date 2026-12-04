@@ -21,6 +21,9 @@ pub struct Config {
     /// Must match the SQS redrive `maxReceiveCount`: a job failing on this
     /// receive publishes a failure tombstone instead of erroring into the DLQ.
     pub max_receive_count: u32,
+    /// Content server base URLs whose entities this function refuses to convert
+    /// (`ABGEN_OWNER_CONTENT_SERVERS`); empty turns the ownership check off.
+    pub owner_content_servers: Vec<String>,
     /// LOD levels the LOD lane builds and publishes (`LOD_LEVELS`).
     pub lod_levels: Vec<u32>,
 }
@@ -77,9 +80,21 @@ impl Config {
             lods_enabled: abgen::clihelp::env_bool("ENABLE_LODS", false),
             bevy_enabled: abgen::clihelp::env_bool("ABGEN_BEVY_VARIANTS", true),
             max_receive_count: max_receive_count_from_env(),
+            owner_content_servers: parse_servers(
+                std::env::var("ABGEN_OWNER_CONTENT_SERVERS").ok().as_deref(),
+            ),
             lod_levels,
         }
     }
+}
+
+/// `ABGEN_OWNER_CONTENT_SERVERS`: comma-separated base URLs, trimmed, without a trailing `/`.
+pub fn parse_servers(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 pub fn default_levels() -> Vec<u32> {
@@ -141,6 +156,16 @@ mod tests {
         assert_eq!(parse_levels(None).unwrap(), vec![1]);
         assert_eq!(parse_levels(Some("")).unwrap(), vec![1]);
         assert_eq!(parse_levels(Some("  ")).unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn owner_content_servers_parsing() {
+        assert!(parse_servers(None).is_empty());
+        assert!(parse_servers(Some(" , ")).is_empty());
+        assert_eq!(
+            parse_servers(Some(" https://a.example/content/ ,https://b.example,, ")),
+            vec!["https://a.example/content", "https://b.example"]
+        );
     }
 
     #[test]

@@ -110,9 +110,22 @@ pub fn convert_entity(
                     format!("{h}_{platform}")
                 };
 
+                // Dependencies the entity lists that could not be fetched; any of them fails the file.
+                let missing_deps: std::sync::Mutex<Vec<(String, String, String)>> =
+                    std::sync::Mutex::new(Vec::new());
                 let resolve_fn = |uri: &str| -> Option<Vec<u8>> {
                     let content_hash = naming::uri_content_hash(uri, f, &content_by_file)?;
-                    client.fetch_content(content_hash).ok()
+                    match client.fetch_content(content_hash) {
+                        Ok(bytes) => Some(bytes),
+                        Err(e) => {
+                            missing_deps.lock().unwrap().push((
+                                uri.to_string(),
+                                content_hash.clone(),
+                                format!("{e:#}"),
+                            ));
+                            None
+                        }
+                    }
                 };
                 let resolve: crate::gltf::Resolve = Some(&resolve_fn);
                 let resolve_hash_fn = |uri: &str| -> Option<String> {
@@ -133,6 +146,15 @@ pub fn convert_entity(
                     ..Default::default()
                 };
                 let data = build_bundle(&glb, &name, h, &opts)?.data;
+                let missing = std::mem::take(&mut *missing_deps.lock().unwrap());
+                if !missing.is_empty() {
+                    let list = missing
+                        .iter()
+                        .map(|(uri, hash, cause)| format!("{uri} (hash {hash}): {cause}"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    anyhow::bail!("{f} (hash {h}): dependency not fetched: {list}");
+                }
                 Ok((name, data))
             })();
             match built {

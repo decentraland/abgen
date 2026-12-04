@@ -229,6 +229,23 @@ is a canonical CID is checked before it is used or copied, any other id is taken
 (downloads into them are verified). A store that already holds content files (for example
 one filled by an earlier version) is reused by `worlds::fetch_to_store` without rechecking them.
 
+A dependency the entity lists (a glTF's external texture or buffer, a wearable's referenced file)
+that cannot be fetched fails the file's build with an error naming the file, the dependency and
+its hash; the bundle is never produced without it. A URI that is not in the entity's content is
+not a failure and is skipped as before.
+
+### Entity ownership
+
+`ABGEN_OWNER_CONTENT_SERVERS` (Lambda) lists, comma-separated, the base URLs of content servers
+whose entities the function must not convert. Before anything is read from or written to the
+output store, a job sends `HEAD {server}/contents/{entityId}` to each: 200 means that server holds
+the entity, 404 means it does not. When one does, the job is refused (`refused:
+owned-by-another-content-server` in the summary, no manifest, no finished event, counted in
+`abgen_lambda_ownership_total{outcome="owned"}`). A redirect, any other status, a timeout or a
+transport error fails the job instead, since ownership could not be told; such a failure never
+publishes a failure tombstone. The check is skipped when the job's own content server is one of the
+listed ones. Unset or empty turns the check off.
+
 Not verified: in `abgen-corpus` collection mode the file-to-hash mapping and the wearable id come
 from the lambdas answer; the bytes are verified against the hashes, the mapping is not.
 
