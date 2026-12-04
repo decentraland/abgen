@@ -1174,6 +1174,7 @@ pub(crate) mod tests {
             lods_enabled: true,
             bevy_enabled: false,
             max_receive_count: 3,
+            owner_content_servers: Vec::new(),
             lod_levels: crate::config::default_levels(),
         }
     }

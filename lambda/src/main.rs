@@ -8,6 +8,7 @@ mod http;
 mod lod;
 mod notify;
 mod output;
+mod ownership;
 mod runtime;
 mod satellite;
 
@@ -66,6 +67,9 @@ fn main() {
                  \x20    ABGEN_EMF_NAMESPACE (CloudWatch EMF metrics on stdout),\n\
                  \x20    ABGEN_LOG_FORMAT (json for JSON logs), RUST_LOG (filter,\n\
                  \x20    default abgen=info,abgen_lambda=info),\n\
+                 \x20    ABGEN_OWNER_CONTENT_SERVERS (comma-separated content server\n\
+                 \x20    base URLs whose entities are refused, never converted;\n\
+                 \x20    unset: no check),\n\
                  \x20    ABGEN_MAX_RECEIVE_COUNT (default 3 — on the final SQS\n\
                  \x20    receive a failed conversion publishes an exitCode-5\n\
                  \x20    tombstone manifest and acks instead of going to the DLQ),\n\
@@ -296,7 +300,11 @@ fn instrumented_job(cfg: &config::Config, job: Result<event::Job>) -> Result<ser
     let summary = job.and_then(|job| {
         let summary = catch_job_panic(|| handle_job(cfg, &job));
         match summary {
-            Err(err) if job.receive_count >= cfg.max_receive_count => {
+            Err(err)
+                if job.receive_count >= cfg.max_receive_count
+                    && err.downcast_ref::<ownership::CheckFailed>().is_none()
+                    && may_tombstone(cfg, &job) =>
+            {
                 tombstone_final_failure(cfg, &job, err)
             }
             other => other,
@@ -362,6 +370,7 @@ pub(crate) fn job_outcome(summary: &Result<serde_json::Value>) -> &'static str {
     match summary {
         Err(_) => "error",
         Ok(v) if v.get("skipped").is_some() => "skipped",
+        Ok(v) if v.get("refused").is_some() => "refused",
         Ok(v) if v.get("tombstoned").is_some() => "tombstoned",
         Ok(v) if v.get("exitCode").and_then(serde_json::Value::as_i64) != Some(0) => "failed",
         Ok(_) => "converted",
@@ -374,6 +383,9 @@ fn handle_job(cfg: &config::Config, job: &event::Job) -> Result<serde_json::Valu
         .as_deref()
         .unwrap_or(&cfg.default_content_server);
     event::validate_content_server(content_server, cfg.allowed_content_server_hosts.as_deref())?;
+    if let Some(refused) = check_ownership(cfg, job, content_server)? {
+        return Ok(refused);
+    }
     let proxy = convert::make_proxy(cfg, content_server);
 
     let mut summary = convert_asset_bundles(cfg, &proxy, job, content_server)?;
@@ -392,6 +404,70 @@ fn handle_job(cfg: &config::Config, job: &event::Job) -> Result<serde_json::Valu
         summary["bevy"] = variants;
     }
     Ok(summary)
+}
+
+/// Before anything is read or written: `Some(summary)` when another content server owns the
+/// entity, `None` to go on. A check that cannot tell is an error. Skipped when no owner server
+/// is configured or the job's own content server is one of them.
+fn check_ownership(
+    cfg: &config::Config,
+    job: &event::Job,
+    content_server: &str,
+) -> Result<Option<serde_json::Value>> {
+    if cfg.owner_content_servers.is_empty() {
+        return Ok(None);
+    }
+    let own = event::normalize_content_server(content_server);
+    if cfg
+        .owner_content_servers
+        .iter()
+        .any(|s| event::normalize_content_server(s) == own)
+    {
+        return Ok(None);
+    }
+    let result = ownership::check(
+        &ownership::agent(),
+        &cfg.owner_content_servers,
+        &job.entity_id,
+    );
+    let outcome = match &result {
+        Ok(ownership::Ownership::Owned { .. }) => "owned",
+        Ok(ownership::Ownership::Unknown) => "clear",
+        Err(_) => "error",
+    };
+    metrics::counter!("abgen_lambda_ownership_total", "outcome" => outcome).increment(1);
+    match result.map_err(|e| e.context(format!("ownership check for {}", job.entity_id)))? {
+        ownership::Ownership::Unknown => Ok(None),
+        ownership::Ownership::Owned { server } => {
+            eprintln!(
+                "refused {}: owned by content server {server}; not converted",
+                job.entity_id
+            );
+            Ok(Some(serde_json::json!({
+                "entityId": job.entity_id,
+                "refused": "owned-by-another-content-server",
+                "server": server,
+            })))
+        }
+    }
+}
+
+/// Whether a failed job may publish a failure tombstone. A tombstone is a manifest for the
+/// entity, so a function with owner servers writes one only for a job the ownership check
+/// clears: asked again here because the job may have failed before the check ran, and the
+/// receive count that leads here is read from the event itself. A job whose own check could
+/// not tell is excluded by its error type before this is asked.
+fn may_tombstone(cfg: &config::Config, job: &event::Job) -> bool {
+    if cfg.owner_content_servers.is_empty() {
+        return true;
+    }
+    let content_server = job
+        .content_server_url
+        .as_deref()
+        .unwrap_or(&cfg.default_content_server);
+    event::validate_content_server(content_server, cfg.allowed_content_server_hosts.as_deref())
+        .is_ok()
+        && matches!(check_ownership(cfg, job, content_server), Ok(None))
 }
 
 /// The asset-bundle half of a conversion job: skip platforms already converted at this
@@ -644,6 +720,7 @@ mod tests {
             lods_enabled: false,
             bevy_enabled: false,
             max_receive_count: 3,
+            owner_content_servers: Vec::new(),
             lod_levels: vec![1],
         }
     }
@@ -922,6 +999,28 @@ mod tests {
         assert!(text.contains("https required"), "{text}");
     }
 
+    /// With owner servers set, a job that fails before the ownership check never reaches the
+    /// tombstone path, whatever receive count its event claims. Validation fails first, so
+    /// no request is sent.
+    #[test]
+    fn a_job_the_ownership_check_did_not_clear_is_never_tombstoned() {
+        let _env = crate::convert::TEST_SPACE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cfg = test_cfg();
+        cfg.owner_content_servers = vec!["https://owner.example/content".to_string()];
+        let job = event::Job {
+            entity_id: "bafktomb02".to_string(),
+            content_server_url: Some("http://10.0.3.7:8500".to_string()),
+            force: false,
+            receive_count: 3,
+        };
+        let err = instrumented_job(&cfg, Ok(job)).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("https required"), "{text}");
+        assert!(!text.contains("tombstone"), "{text}");
+    }
+
     #[test]
     fn catch_job_panic_converts_panics_to_errors() {
         assert_eq!(catch_job_panic(|| Ok(json!(1))).unwrap(), json!(1));
@@ -959,6 +1058,10 @@ mod tests {
         assert_eq!(
             job_outcome(&Ok(json!({"skipped": "already-converted"}))),
             "skipped"
+        );
+        assert_eq!(
+            job_outcome(&Ok(json!({"refused": "owned-by-another-content-server"}))),
+            "refused"
         );
         assert_eq!(job_outcome(&Ok(json!({"exitCode": 1}))), "failed");
         assert_eq!(job_outcome(&Ok(json!({"exitCode": 0}))), "converted");
