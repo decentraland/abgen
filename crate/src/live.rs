@@ -2168,7 +2168,7 @@ pub mod stub {
 mod tests {
     use super::*;
 
-    fn temp_cache(tag: &str) -> PathBuf {
+    pub(super) fn temp_cache(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("abgen-live-test-{tag}-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -3376,6 +3376,7 @@ mod tests {
 
 #[cfg(test)]
 mod prune_tests {
+    use super::tests::temp_cache;
     use super::*;
 
     #[test]

@@ -339,7 +339,9 @@ pub fn is_loopback_host(host: &str) -> bool {
 /// The one place preview ids are decided. A preview id (`b64-...`, a path on a local preview
 /// server, not a CID) names no content, so it is accepted unverified only when `host` is this
 /// machine; from any other host it is refused. A canonical CID is never decided here: it is
-/// always verified.
+/// always verified. A catalyst on a loopback address is covered by the same rule: it serves
+/// no preview ids, since a deployment's content hashes are CIDs. A preview server reached by
+/// another address (a container host address, `host.docker.internal`) is refused.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn preview_id_accepted(id: &str, host: &str) -> bool {
     crate::naming::is_content_versioned_id(id) && is_loopback_host(host)

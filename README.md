@@ -211,7 +211,8 @@ with a warning, so its pointers come back unresolved.
 
 Preview ids (`b64-...`, paths on a local preview server) are not CIDs. They are accepted
 unverified only when the server they come from is this machine (`localhost`, 127.0.0.0/8, `::1`),
-and refused from any other host. A canonical CID is verified from every host, loopback included.
+and refused from any other host, so a preview server reached through a container host address is
+refused too. A canonical CID is verified from every host, loopback included.
 Any other id that is not a `Qm...`/`ba...` CID is refused. The Lambda cannot take the loopback
 case: it accepts only `https` content servers with a public DNS name from its allowlist.
 
