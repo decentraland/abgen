@@ -10,6 +10,18 @@ use anyhow::Result;
 use std::time::Duration;
 
 const RETRIES: usize = 3;
+/// Per request. The answer is a status line, so a server that has not given one by then is
+/// treated as unable to tell rather than waited on for the conversion client's full timeout.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// No redirects: an owner server answers for itself or the check cannot tell.
+pub fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(REQUEST_TIMEOUT))
+        .max_redirects(0)
+        .build()
+        .into()
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Ownership {
@@ -119,7 +131,7 @@ mod tests {
 
     #[test]
     fn a_server_that_holds_the_entity_owns_it() {
-        let agent = crate::catalyst::agent();
+        let agent = agent();
         let servers = vec![serve(404), serve(200)];
         assert_eq!(
             check(&agent, &servers, ID).unwrap(),
@@ -131,14 +143,14 @@ mod tests {
 
     #[test]
     fn an_entity_no_server_holds_is_unknown() {
-        let agent = crate::catalyst::agent();
+        let agent = agent();
         let servers = vec![serve(404), serve(404)];
         assert_eq!(check(&agent, &servers, ID).unwrap(), Ownership::Unknown);
     }
 
     #[test]
     fn an_unexpected_answer_is_an_error_the_runner_can_recognise() {
-        let agent = crate::catalyst::agent();
+        let agent = agent();
         for status in [500, 403, 302] {
             let err = check(&agent, &[serve(status)], ID).unwrap_err();
             assert!(err.downcast_ref::<CheckFailed>().is_some(), "{status}");
@@ -150,7 +162,7 @@ mod tests {
 
     #[test]
     fn an_entity_id_that_is_not_alphanumeric_is_refused() {
-        let agent = crate::catalyst::agent();
+        let agent = agent();
         for id in ["", "a/b", "a?b", "a b", "..", "a#b"] {
             let err = check(&agent, &[serve(200)], id).unwrap_err();
             assert!(err.downcast_ref::<CheckFailed>().is_some(), "{id:?}");

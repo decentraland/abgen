@@ -88,11 +88,14 @@ impl Config {
     }
 }
 
-/// `ABGEN_OWNER_CONTENT_SERVERS`: comma-separated base URLs, trimmed, without a trailing `/`.
+/// `ABGEN_OWNER_CONTENT_SERVERS`: comma-separated base URLs, normalised like a job's content
+/// server so a value ending in `/contents` still probes `{base}/contents/{id}`.
 pub fn parse_servers(raw: Option<&str>) -> Vec<String> {
     raw.unwrap_or_default()
         .split(',')
-        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::event::normalize_content_server)
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -165,6 +168,10 @@ mod tests {
         assert_eq!(
             parse_servers(Some(" https://a.example/content/ ,https://b.example,, ")),
             vec!["https://a.example/content", "https://b.example"]
+        );
+        assert_eq!(
+            parse_servers(Some("https://a.example/content/contents/")),
+            vec!["https://a.example/content"]
         );
     }
 

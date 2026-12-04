@@ -300,10 +300,10 @@ fn instrumented_job(cfg: &config::Config, job: Result<event::Job>) -> Result<ser
     let summary = job.and_then(|job| {
         let summary = catch_job_panic(|| handle_job(cfg, &job));
         match summary {
-            // A refused or undecided ownership check never converted anything: no tombstone.
             Err(err)
                 if job.receive_count >= cfg.max_receive_count
-                    && err.downcast_ref::<ownership::CheckFailed>().is_none() =>
+                    && err.downcast_ref::<ownership::CheckFailed>().is_none()
+                    && may_tombstone(cfg, &job) =>
             {
                 tombstone_final_failure(cfg, &job, err)
             }
@@ -426,7 +426,7 @@ fn check_ownership(
         return Ok(None);
     }
     let result = ownership::check(
-        &catalyst::agent(),
+        &ownership::agent(),
         &cfg.owner_content_servers,
         &job.entity_id,
     );
@@ -450,6 +450,24 @@ fn check_ownership(
             })))
         }
     }
+}
+
+/// Whether a failed job may publish a failure tombstone. A tombstone is a manifest for the
+/// entity, so a function with owner servers writes one only for a job the ownership check
+/// clears: asked again here because the job may have failed before the check ran, and the
+/// receive count that leads here is read from the event itself. A job whose own check could
+/// not tell is excluded by its error type before this is asked.
+fn may_tombstone(cfg: &config::Config, job: &event::Job) -> bool {
+    if cfg.owner_content_servers.is_empty() {
+        return true;
+    }
+    let content_server = job
+        .content_server_url
+        .as_deref()
+        .unwrap_or(&cfg.default_content_server);
+    event::validate_content_server(content_server, cfg.allowed_content_server_hosts.as_deref())
+        .is_ok()
+        && matches!(check_ownership(cfg, job, content_server), Ok(None))
 }
 
 /// The asset-bundle half of a conversion job: skip platforms already converted at this
@@ -979,6 +997,28 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("https required"), "{text}");
+    }
+
+    /// With owner servers set, a job that fails before the ownership check never reaches the
+    /// tombstone path, whatever receive count its event claims. Validation fails first, so
+    /// no request is sent.
+    #[test]
+    fn a_job_the_ownership_check_did_not_clear_is_never_tombstoned() {
+        let _env = crate::convert::TEST_SPACE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cfg = test_cfg();
+        cfg.owner_content_servers = vec!["https://owner.example/content".to_string()];
+        let job = event::Job {
+            entity_id: "bafktomb02".to_string(),
+            content_server_url: Some("http://10.0.3.7:8500".to_string()),
+            force: false,
+            receive_count: 3,
+        };
+        let err = instrumented_job(&cfg, Ok(job)).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("https required"), "{text}");
+        assert!(!text.contains("tombstone"), "{text}");
     }
 
     #[test]
