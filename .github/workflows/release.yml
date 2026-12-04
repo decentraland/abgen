@@ -1120,11 +1120,48 @@ jobs:
           # runs `napi build`, and they are the package's entry point.
           npx napi artifacts --dir artifacts
           ls -R ./npm
-          # npm's prepublishOnly hook runs `napi prepublish`, which publishes
-          # the per-platform packages and rewires optionalDependencies but
-          # does NOT publish @dcl/abgen-node itself — `npm publish` below
-          # does that.
-          npm publish --access public
+          # Published here, package by package, and not by the prepublishOnly
+          # hook (`napi prepublish`): that publishes every per-platform package
+          # unconditionally, so a job that stopped part-way could never be
+          # re-run, npm refusing a version it already has. A version already
+          # on npm is skipped, which is what lets a re-run finish the set.
+          version="${GITHUB_REF_NAME#v}"
+          # stderr stays in the log: a registry error reads as "not on npm"
+          # here, and the publish that follows would otherwise hide the cause.
+          on_npm() { test -n "$(npm view "$1@$version" version)"; }
+          # Every binary is checked before anything is published, so a missing
+          # one cannot leave the set partly published.
+          count=0
+          for dir in npm/*/; do
+            test -f "$dir$(node -p "require('./${dir}package.json').main")"
+            count=$((count + 1))
+          done
+          test "$count" -eq 5
+          for dir in npm/*/; do
+            name="$(node -p "require('./${dir}package.json').name")"
+            (cd "$dir" && npm version "$version" --no-git-tag-version --ignore-scripts --allow-same-version)
+            if on_npm "$name"; then
+              echo "skip: $name@$version is already on npm"
+            else
+              (cd "$dir" && npm publish --access public)
+            fi
+            # What `napi prepublish` did for the main package: pin each
+            # per-platform package at this version.
+            NAME="$name" VERSION="$version" node -e '
+              const fs = require("fs")
+              const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"))
+              pkg.optionalDependencies = { ...pkg.optionalDependencies, [process.env.NAME]: process.env.VERSION }
+              fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n")
+            '
+          done
+          node -p "JSON.stringify(require('./package.json').optionalDependencies, null, 2)"
+          if on_npm @dcl/abgen-node; then
+            echo "skip: @dcl/abgen-node@$version is already on npm"
+          else
+            # --ignore-scripts: the prepublishOnly hook would publish the
+            # per-platform packages again.
+            npm publish --access public --ignore-scripts
+          fi
 
   publish:
     needs: [build, promote, ci-green, release-guard]
