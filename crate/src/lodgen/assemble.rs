@@ -25,7 +25,12 @@ pub fn fetch_cached(
 ) -> Result<Vec<u8>> {
     let cache_path = cache_dir.map(|dir| dir.join(&*crate::naming::fs_safe_component(hash)));
     if let Some(path) = &cache_path {
-        if let Ok(bytes) = std::fs::read(path) {
+        // A cached file is used only when it is the content its name says; otherwise it is a
+        // miss and the verified fetch below replaces it.
+        if let Some(bytes) = std::fs::read(path)
+            .ok()
+            .filter(|bytes| crate::content_hash::verify_hash(bytes, hash))
+        {
             client.record_cache_hit(bytes.len());
             return Ok(bytes);
         }
@@ -1256,8 +1261,37 @@ mod tests {
         ]
     }
 
-    fn stage(cache: &Path, hash: &str, bytes: &[u8]) {
-        std::fs::write(cache.join(hash), bytes).unwrap();
+    /// Stores `bytes` in the content cache under their real CID, which is returned: a cached
+    /// file is used only when it is the content its name says.
+    fn stage(cache: &Path, bytes: &[u8]) -> String {
+        let id = crate::content_hash::hash_v1(bytes);
+        std::fs::write(cache.join(&id), bytes).unwrap();
+        id
+    }
+
+    #[test]
+    fn cached_content_is_reverified_and_a_stale_entry_is_a_miss() {
+        let cache = temp_cache("reverify");
+        let cid = crate::content_hash::hash_v1(b"glb bytes");
+
+        std::fs::write(cache.join(&cid), b"glb bytes").unwrap();
+        let hit = fetch_cached(&dummy_client(), Some(&cache), &cid).unwrap();
+        assert_eq!(hit, b"glb bytes");
+
+        std::fs::write(cache.join(&cid), b"written before verification").unwrap();
+        assert!(fetch_cached(&dummy_client(), Some(&cache), &cid).is_err());
+
+        let (host, _) = crate::live::stub::serve_verified(vec![(
+            format!("/contents/{cid}"),
+            200,
+            b"glb bytes".to_vec(),
+        )]);
+        let client = crate::catalyst::CatalystClient::new(&format!("http://{host}"));
+        assert_eq!(
+            fetch_cached(&client, Some(&cache), &cid).unwrap(),
+            b"glb bytes"
+        );
+        assert_eq!(std::fs::read(cache.join(&cid)).unwrap(), b"glb bytes");
     }
 
     fn summary_line(model: &LodModel) -> &str {
@@ -1337,10 +1371,10 @@ mod tests {
         json["scenes"] = json!([{"nodes": [0]}]);
         let patched = rebuild(&json, &bin);
         let cache = temp_cache("collider");
-        stage(&cache, "hcollider", &patched);
+        let hcollider = stage(&cache, &patched);
         let model = asm(
-            &entity(&[("m.glb", "hcollider")]),
-            &[place("hcollider")],
+            &entity(&[("m.glb", hcollider.as_str())]),
+            &[place(hcollider.as_str())],
             &cache,
         );
         assert_eq!(model.total_tris(), 1);
@@ -1355,16 +1389,16 @@ mod tests {
         let cube = cube_model();
         let glb = emit_glb(&cube).unwrap();
         let cache = temp_cache("trs");
-        stage(&cache, "hcube", &glb);
+        let hcube = stage(&cache, &glb);
         let s2 = std::f64::consts::FRAC_1_SQRT_2;
         let placement = Placement {
             position: [3.0, 4.0, 5.0],
             rotation: [0.0, s2, 0.0, s2],
             scale: [1.0, 1.0, 1.0],
-            ..place("hcube")
+            ..place(hcube.as_str())
         };
         let model = asm(
-            &entity(&[("cube.glb", "hcube")]),
+            &entity(&[("cube.glb", hcube.as_str())]),
             std::slice::from_ref(&placement),
             &cache,
         );
@@ -1394,12 +1428,12 @@ mod tests {
         let cube = cube_model();
         let glb = emit_glb(&cube).unwrap();
         let cache = temp_cache("frame");
-        stage(&cache, "hcube", &glb);
+        let hcube = stage(&cache, &glb);
         let model = asm(
-            &entity(&[("cube.glb", "hcube")]),
+            &entity(&[("cube.glb", hcube.as_str())]),
             &[Placement {
                 position: [88.8968276977539, 0.2825070321559906, 13.414548873901368],
-                ..place("hcube")
+                ..place(hcube.as_str())
             }],
             &cache,
         );
@@ -1497,10 +1531,10 @@ mod tests {
         let src = tri_prim(0.0, [0.0, 0.0]);
         let glb = tri_glb();
         let cache = temp_cache("closedform");
-        stage(&cache, "htri", &glb);
-        let placement = quarter_turn_placement("htri");
+        let htri = stage(&cache, &glb);
+        let placement = quarter_turn_placement(htri.as_str());
         let model = asm(
-            &entity(&[("tri.glb", "htri")]),
+            &entity(&[("tri.glb", htri.as_str())]),
             std::slice::from_ref(&placement),
             &cache,
         );
@@ -1552,14 +1586,14 @@ mod tests {
         let cube = cube_model();
         let glb = emit_glb(&cube).unwrap();
         let cache = temp_cache("mirroridx");
-        stage(&cache, "hcube", &glb);
-        let ent = entity(&[("cube.glb", "hcube")]);
-        let plain = asm(&ent, &[place("hcube")], &cache);
+        let hcube = stage(&cache, &glb);
+        let ent = entity(&[("cube.glb", hcube.as_str())]);
+        let plain = asm(&ent, &[place(hcube.as_str())], &cache);
         let mirrored = asm(
             &ent,
             &[Placement {
                 scale: [-1.0, 1.0, 1.0],
-                ..place("hcube")
+                ..place(hcube.as_str())
             }],
             &cache,
         );
@@ -1605,14 +1639,14 @@ mod tests {
         ))
         .unwrap();
         let cache = temp_cache("uvv");
-        stage(&cache, "htri", &glb);
-        let ent = entity(&[("tri.glb", "htri")]);
+        let htri = stage(&cache, &glb);
+        let ent = entity(&[("tri.glb", htri.as_str())]);
         for placement in [
-            place("htri"),
-            quarter_turn_placement("htri"),
+            place(htri.as_str()),
+            quarter_turn_placement(htri.as_str()),
             Placement {
                 scale: [-1.0, 1.0, 1.0],
-                ..place("htri")
+                ..place(htri.as_str())
             },
         ] {
             let model = asm(&ent, std::slice::from_ref(&placement), &cache);
@@ -1633,14 +1667,14 @@ mod tests {
         let cube = cube_model();
         let glb = emit_glb(&cube).unwrap();
         let cache = temp_cache("evenneg");
-        stage(&cache, "hcube", &glb);
-        let ent = entity(&[("cube.glb", "hcube")]);
-        let plain = asm(&ent, &[place("hcube")], &cache);
+        let hcube = stage(&cache, &glb);
+        let ent = entity(&[("cube.glb", hcube.as_str())]);
+        let plain = asm(&ent, &[place(hcube.as_str())], &cache);
         let turned = asm(
             &ent,
             &[Placement {
                 scale: [-1.0, -1.0, 1.0],
-                ..place("hcube")
+                ..place(hcube.as_str())
             }],
             &cache,
         );
@@ -1663,16 +1697,16 @@ mod tests {
         let cube = cube_model();
         let glb = emit_glb(&cube).unwrap();
         let cache = temp_cache("zeroscale");
-        stage(&cache, "hcube", &glb);
-        let ent = entity(&[("cube.glb", "hcube")]);
+        let hcube = stage(&cache, &glb);
+        let ent = entity(&[("cube.glb", hcube.as_str())]);
         let model = asm(
             &ent,
             &[
-                place("hcube"),
+                place(hcube.as_str()),
                 Placement {
                     position: [5.0, 0.0, 0.0],
                     scale: [1.0, 0.0, 1.0],
-                    ..place("hcube")
+                    ..place(hcube.as_str())
                 },
             ],
             &cache,
@@ -1692,7 +1726,8 @@ mod tests {
             model
                 .log
                 .iter()
-                .any(|l| l.starts_with("placement 1 hcube") && l.contains("skipped zero scale")),
+                .any(|l| l.starts_with(&format!("placement 1 {hcube}"))
+                    && l.contains("skipped zero scale")),
             "{:?}",
             model.log
         );
@@ -1701,7 +1736,7 @@ mod tests {
             &ent,
             &[Placement {
                 scale: [0.0, 0.0, 0.0],
-                ..place("hcube")
+                ..place(hcube.as_str())
             }],
             &cache,
         );
@@ -1714,15 +1749,15 @@ mod tests {
         let cube = cube_model();
         let glb = emit_glb(&cube).unwrap();
         let cache = temp_cache("mirror");
-        stage(&cache, "hcube", &glb);
-        let ent = entity(&[("cube.glb", "hcube")]);
-        let plain = asm(&ent, &[place("hcube")], &cache);
+        let hcube = stage(&cache, &glb);
+        let ent = entity(&[("cube.glb", hcube.as_str())]);
+        let plain = asm(&ent, &[place(hcube.as_str())], &cache);
         assert!((signed_volume(&plain) - 1.0).abs() < 1e-4);
         let mirrored = asm(
             &ent,
             &[Placement {
                 scale: [-1.0, 1.0, 1.0],
-                ..place("hcube")
+                ..place(hcube.as_str())
             }],
             &cache,
         );
@@ -1766,16 +1801,16 @@ mod tests {
             json!({"KHR_texture_transform": {"offset": [0.1, 0.2], "scale": [2.0, 3.0]}});
         let with_xform = rebuild(&json, &bin);
         let cache = temp_cache("uv");
-        stage(&cache, "hplain", &glb);
-        stage(&cache, "hxform", &with_xform);
-        let ent = entity(&[("a.glb", "hplain"), ("b.glb", "hxform")]);
-        let plain = asm(&ent, &[place("hplain")], &cache);
+        let hplain = stage(&cache, &glb);
+        let hxform = stage(&cache, &with_xform);
+        let ent = entity(&[("a.glb", hplain.as_str()), ("b.glb", hxform.as_str())]);
+        let plain = asm(&ent, &[place(hplain.as_str())], &cache);
         let uv = plain.primitives[0].uvs[0];
         assert!(
             (uv[0] - 0.25).abs() < 1e-6 && (uv[1] - 0.5).abs() < 1e-6,
             "{uv:?}"
         );
-        let baked = asm(&ent, &[place("hxform")], &cache);
+        let baked = asm(&ent, &[place(hxform.as_str())], &cache);
         let uv = baked.primitives[0].uvs[0];
         assert!(
             (uv[0] - 0.6).abs() < 1e-5 && (uv[1] - 1.7).abs() < 1e-5,
@@ -1790,10 +1825,10 @@ mod tests {
         let b = textured_tri_glb("matB", 5.0, &png);
         assert_ne!(a, b);
         let cache = temp_cache("dedupe");
-        stage(&cache, "ha", &a);
-        stage(&cache, "hb", &b);
-        let ent = entity(&[("a.glb", "ha"), ("b.glb", "hb")]);
-        let model = asm(&ent, &[place("ha"), place("hb")], &cache);
+        let ha = stage(&cache, &a);
+        let hb = stage(&cache, &b);
+        let ent = entity(&[("a.glb", ha.as_str()), ("b.glb", hb.as_str())]);
+        let model = asm(&ent, &[place(ha.as_str()), place(hb.as_str())], &cache);
         assert_eq!(model.images.len(), 1);
         assert_eq!(model.materials.len(), 1);
         assert_eq!(model.materials[0].name, "matA");
@@ -1832,9 +1867,9 @@ mod tests {
         let src = rebuild(&json, &bin);
 
         let cache = temp_cache("rawmat");
-        stage(&cache, "htruth", &src);
-        let ent = entity(&[("truth.glb", "htruth")]);
-        let pl = [place("htruth")];
+        let htruth = stage(&cache, &src);
+        let ent = entity(&[("truth.glb", htruth.as_str())]);
+        let pl = [place(htruth.as_str())];
 
         let raw = asm_lane(
             &ent,
@@ -1920,11 +1955,11 @@ mod tests {
     #[test]
     fn fidelity_lane_carries_usable_mr_texture_per_texel() {
         let cache = temp_cache("mrcarry");
-        stage(&cache, "hmet", &mr_test_glb());
+        let hmet = stage(&cache, &mr_test_glb());
 
         let fid = assemble_lane(
             &cache,
-            "hmet",
+            hmet.as_str(),
             model::MatLane {
                 fidelity: true,
                 ..Default::default()
@@ -1937,7 +1972,7 @@ mod tests {
         assert!(model::is_metal(m));
         assert_eq!(fid.images.len(), 2);
 
-        let plain = assemble_lane(&cache, "hmet", Default::default());
+        let plain = assemble_lane(&cache, hmet.as_str(), Default::default());
         assert_eq!(plain.materials[0].metallic, 0.0);
         assert_eq!(plain.materials[0].roughness, 1.0);
         assert_eq!(plain.materials[0].mr_image, None);
@@ -1951,11 +1986,11 @@ mod tests {
             serde_json::json!(1);
         let src = rebuild(&json, &bin);
         let cache = temp_cache("mrfold");
-        stage(&cache, "hmet", &src);
+        let hmet = stage(&cache, &src);
 
         let fid = assemble_lane(
             &cache,
-            "hmet",
+            hmet.as_str(),
             model::MatLane {
                 fidelity: true,
                 ..Default::default()
@@ -1975,11 +2010,11 @@ mod tests {
             serde_json::json!({"KHR_texture_transform": {"scale": [2.0, 2.0]}});
         let src = rebuild(&json, &bin);
         let cache = temp_cache("mrxf");
-        stage(&cache, "hmet", &src);
+        let hmet = stage(&cache, &src);
 
         let fid = assemble_lane(
             &cache,
-            "hmet",
+            hmet.as_str(),
             model::MatLane {
                 fidelity: true,
                 ..Default::default()
@@ -1999,10 +2034,10 @@ mod tests {
         let a = textured_tri_glb("PigeonBaked", 0.0, &png_a);
         let b = textured_tri_glb("PigeonBaked", 5.0, &png_b);
         let cache = temp_cache("names");
-        stage(&cache, "ha", &a);
-        stage(&cache, "hb", &b);
-        let ent = entity(&[("a.glb", "ha"), ("b.glb", "hb")]);
-        let model = asm(&ent, &[place("ha"), place("hb")], &cache);
+        let ha = stage(&cache, &a);
+        let hb = stage(&cache, &b);
+        let ent = entity(&[("a.glb", ha.as_str()), ("b.glb", hb.as_str())]);
+        let model = asm(&ent, &[place(ha.as_str()), place(hb.as_str())], &cache);
         assert_eq!(model.materials.len(), 2);
         assert_eq!(model.images.len(), 2);
         let names: HashSet<&str> = model.materials.iter().map(|m| m.name.as_str()).collect();
@@ -2015,11 +2050,11 @@ mod tests {
     fn multi_placement_tri_count() {
         let glb = tri_glb();
         let cache = temp_cache("multi");
-        stage(&cache, "htri", &glb);
-        let ent = entity(&[("t.glb", "htri")]);
+        let htri = stage(&cache, &glb);
+        let ent = entity(&[("t.glb", htri.as_str())]);
         let mk = |x: f64| Placement {
             position: [x, 0.0, 0.0],
-            ..place("htri")
+            ..place(htri.as_str())
         };
         let model = asm(&ent, &[mk(0.0), mk(10.0), mk(20.0)], &cache);
         assert_eq!(model.total_tris(), 3);
@@ -2054,9 +2089,9 @@ mod tests {
     fn unresolvable_placement_skipped_rest_assembled() {
         let glb = tri_glb();
         let cache = temp_cache("skipunres");
-        stage(&cache, "htri", &glb);
+        let htri = stage(&cache, &glb);
         let ent = entity(&[
-            ("models/ok.glb", "htri"),
+            ("models/ok.glb", htri.as_str()),
             (
                 "models/wearables/second_floor/A/spy_suit_lower_body.glb",
                 "hspy",
@@ -2089,19 +2124,19 @@ mod tests {
     fn assembly_records_every_deployment_file_it_read() {
         let glb = tri_glb();
         let cache = temp_cache("deps");
-        stage(&cache, "htri", &glb);
+        let htri = stage(&cache, &glb);
         // Two deployment names share the placed hash: both are recorded, so the reuse check
         // stays conservative whichever name the scene resolved through.
         let ent = entity(&[
-            ("models/Tree.glb", "htri"),
-            ("models/copy-of-tree.glb", "htri"),
+            ("models/Tree.glb", htri.as_str()),
+            ("models/copy-of-tree.glb", htri.as_str()),
             ("models/unused.glb", "hunused"),
             ("scene-thumbnail.png", "hthumb"),
         ]);
         let (model, deps) = assemble_recording(
             &dummy_client(),
             &ent,
-            &[place("htri")],
+            &[place(htri.as_str())],
             &[],
             1,
             Some(&cache),
@@ -2110,8 +2145,8 @@ mod tests {
         .unwrap();
         assert_eq!(model.total_tris(), 1);
         let want: BTreeMap<String, String> = [
-            ("models/tree.glb", "htri"),
-            ("models/copy-of-tree.glb", "htri"),
+            ("models/tree.glb", htri.as_str()),
+            ("models/copy-of-tree.glb", htri.as_str()),
         ]
         .into_iter()
         .map(|(f, h)| (f.to_string(), h.to_string()))
@@ -2129,8 +2164,12 @@ mod tests {
         let padded = rebuild_pad(&json, &bin, 0, 4);
         assert!(crate::gltf::parse(&padded, ".glb", None, false, true).is_err());
         let cache = temp_cache("nulpad");
-        stage(&cache, "hnul", &padded);
-        let model = asm(&entity(&[("t.glb", "hnul")]), &[place("hnul")], &cache);
+        let hnul = stage(&cache, &padded);
+        let model = asm(
+            &entity(&[("t.glb", hnul.as_str())]),
+            &[place(hnul.as_str())],
+            &cache,
+        );
         assert_eq!(model.total_tris(), 1);
     }
 
@@ -2139,12 +2178,12 @@ mod tests {
         let cube = cube_model();
         let glb = emit_glb(&cube).unwrap();
         let cache = temp_cache("reparse");
-        stage(&cache, "hcube", &glb);
+        let hcube = stage(&cache, &glb);
         let model = asm(
-            &entity(&[("cube.glb", "hcube")]),
+            &entity(&[("cube.glb", hcube.as_str())]),
             &[Placement {
                 position: [1.0, 2.0, 3.0],
-                ..place("hcube")
+                ..place(hcube.as_str())
             }],
             &cache,
         );

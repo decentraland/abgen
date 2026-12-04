@@ -192,21 +192,41 @@ fn guard_base_url_with(url: &str, allow_private: bool) -> Result<()> {
     Ok(())
 }
 
+/// The entity file of `scene`, fetched by its id and verified against it: the id is the CID of
+/// the file's bytes, so a server cannot answer with another document.
 pub fn fetch_scene_entity(scene: &WorldScene, timeout_secs: u64) -> Result<serde_json::Value> {
     let url = format!("{}{}", scene.base_url, scene.entity_id);
     guard_base_url(&url)?;
-    let mut v: serde_json::Value = serde_json::from_slice(&http_get_timeout(&url, timeout_secs)?)
-        .with_context(|| format!("parse entity {url}"))?;
-    crate::catalyst::ensure_entity_id(&mut v, &scene.entity_id);
+    entity_from_url(&url, &scene.entity_id, timeout_secs)
+}
+
+fn entity_from_url(url: &str, entity_id: &str, timeout_secs: u64) -> Result<serde_json::Value> {
+    let raw = http_get_timeout(url, timeout_secs)?;
+    crate::content_hash::ensure_matches(&raw, entity_id, url)?;
+    let mut v: serde_json::Value =
+        serde_json::from_slice(&raw).with_context(|| format!("parse entity {url}"))?;
+    crate::catalyst::ensure_entity_id(&mut v, entity_id);
     Ok(v)
 }
 
+/// Downloads `cid` from `base_url` into `store`: the bytes are written only when they are the
+/// content `cid` names, and are returned.
+fn download_into_store(store: &LocalContentStore, base_url: &str, cid: &str) -> Result<Vec<u8>> {
+    let url = format!("{base_url}{cid}");
+    let data = http_get(&url)?;
+    crate::content_hash::ensure_matches(&data, cid, &url)?;
+    store.write(cid, &data)?;
+    Ok(data)
+}
+
+/// Fills in `cid` when `store` has no file for it. A file already there is taken as it is:
+/// stores are directories that outlive a run, and every writer in this crate verifies, but
+/// a file put there by something else is not rechecked here.
 fn fetch_to_store(store: &LocalContentStore, base_url: &str, cid: &str) -> Result<bool> {
     if store.exists(cid) {
         return Ok(false);
     }
-    let data = http_get(&format!("{base_url}{cid}"))?;
-    store.write(cid, &data)?;
+    download_into_store(store, base_url, cid)?;
     Ok(true)
 }
 
@@ -215,9 +235,18 @@ pub fn fetch_scene_into_store(
     scene: &WorldScene,
 ) -> Result<(usize, usize)> {
     guard_base_url(&scene.base_url)?;
-    fetch_to_store(store, &scene.base_url, &scene.entity_id)
-        .with_context(|| format!("fetch entity {}", scene.entity_id))?;
-    let entity: serde_json::Value = serde_json::from_slice(&store.fetch(&scene.entity_id)?)
+    fill_store_for_scene(store, scene)
+}
+
+fn fill_store_for_scene(store: &LocalContentStore, scene: &WorldScene) -> Result<(usize, usize)> {
+    // The entity file decides which content is fetched and converted, so a copy already in the
+    // store is used only when it is the file the id names; otherwise it is downloaded again.
+    let entity_bytes = match store.fetch(&scene.entity_id) {
+        Ok(bytes) if crate::content_hash::verify_hash(&bytes, &scene.entity_id) => bytes,
+        _ => download_into_store(store, &scene.base_url, &scene.entity_id)
+            .with_context(|| format!("fetch entity {}", scene.entity_id))?,
+    };
+    let entity: serde_json::Value = serde_json::from_slice(&entity_bytes)
         .with_context(|| format!("parse entity {}", scene.entity_id))?;
     let hashes: Vec<String> = entity
         .get("content")
@@ -355,5 +384,123 @@ mod tests {
         let scenes = scenes_from_about(&about, DEFAULT_WORLDS_URL).unwrap();
         assert_eq!(scenes.len(), 1);
         assert_eq!(scenes[0].entity_id, "bafkreiabc");
+    }
+
+    fn temp_store(tag: &str) -> (LocalContentStore, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "abgen-worlds-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        (LocalContentStore::new(&dir), dir)
+    }
+
+    fn entity_doc(hashes: &[&str]) -> Vec<u8> {
+        let content: Vec<serde_json::Value> = hashes
+            .iter()
+            .enumerate()
+            .map(|(i, h)| serde_json::json!({"file": format!("f{i}.bin"), "hash": h}))
+            .collect();
+        serde_json::json!({"type": "scene", "pointers": ["0,0"], "content": content})
+            .to_string()
+            .into_bytes()
+    }
+
+    #[test]
+    fn scene_entity_file_must_be_the_content_its_id_names() {
+        let doc = entity_doc(&[]);
+        let id = crate::content_hash::hash_v1(&doc);
+        let (host, _) =
+            crate::live::stub::serve_verified(vec![(format!("/contents/{id}"), 200, doc.clone())]);
+        let url = format!("http://{host}/contents/{id}");
+        let entity = entity_from_url(&url, &id, 5).unwrap();
+        assert_eq!(entity["id"], id.as_str());
+        assert_eq!(entity["type"], "scene");
+
+        let other = br#"{"id":"bafkreib","type":"scene","content":[]}"#.to_vec();
+        let other_id = crate::content_hash::hash_v1(&other);
+        let (host, _) =
+            crate::live::stub::serve_verified(vec![(format!("/contents/{other_id}"), 200, other)]);
+        let url = format!("http://{host}/contents/{other_id}");
+        let entity = entity_from_url(&url, &other_id, 5).unwrap();
+        assert_eq!(entity["id"], other_id.as_str());
+
+        let (host, _) = crate::live::stub::serve_verified(vec![(
+            format!("/contents/{id}"),
+            200,
+            entity_doc(&["bafkreievil"]),
+        )]);
+        let err = entity_from_url(&format!("http://{host}/contents/{id}"), &id, 5)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&id) && err.contains("does not match"), "{err}");
+    }
+
+    #[test]
+    fn store_fill_drops_content_that_is_not_its_cid() {
+        let good_id = crate::content_hash::hash_v1(b"good-bytes");
+        let bad_id = crate::content_hash::hash_v1(b"expected-bytes");
+        let doc = entity_doc(&[&good_id, &bad_id]);
+        let id = crate::content_hash::hash_v1(&doc);
+        let (host, _) = crate::live::stub::serve_verified(vec![
+            (format!("/contents/{id}"), 200, doc.clone()),
+            (format!("/contents/{good_id}"), 200, b"good-bytes".to_vec()),
+            (
+                format!("/contents/{bad_id}"),
+                200,
+                b"planted-bytes".to_vec(),
+            ),
+        ]);
+        let scene = WorldScene {
+            entity_id: id.clone(),
+            base_url: format!("http://{host}/contents/"),
+        };
+        let (store, dir) = temp_store("fill");
+        let (fetched, total) = fill_store_for_scene(&store, &scene).unwrap();
+        assert_eq!((fetched, total), (1, 2));
+        assert_eq!(store.fetch(&id).unwrap(), doc);
+        assert_eq!(store.fetch(&good_id).unwrap(), b"good-bytes");
+        assert!(!store.exists(&bad_id), "mismatching bytes are never stored");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn store_fill_refuses_an_entity_file_that_is_not_its_id() {
+        let doc = entity_doc(&["bafkreigood"]);
+        let id = crate::content_hash::hash_v1(&doc);
+        let (host, _) = crate::live::stub::serve_verified(vec![(
+            format!("/contents/{id}"),
+            200,
+            entity_doc(&["bafkreievil"]),
+        )]);
+        let scene = WorldScene {
+            entity_id: id.clone(),
+            base_url: format!("http://{host}/contents/"),
+        };
+        let (store, dir) = temp_store("badentity");
+        let err = format!("{:#}", fill_store_for_scene(&store, &scene).unwrap_err());
+        assert!(err.contains("does not match"), "{err}");
+        assert!(!store.exists(&id));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn store_fill_replaces_a_stored_entity_file_that_is_not_its_id() {
+        let doc = entity_doc(&[]);
+        let id = crate::content_hash::hash_v1(&doc);
+        let (host, _) =
+            crate::live::stub::serve_verified(vec![(format!("/contents/{id}"), 200, doc.clone())]);
+        let scene = WorldScene {
+            entity_id: id.clone(),
+            base_url: format!("http://{host}/contents/"),
+        };
+        let (store, dir) = temp_store("staleentity");
+        store.write(&id, &entity_doc(&["bafkreievil"])).unwrap();
+        assert_eq!(fill_store_for_scene(&store, &scene).unwrap(), (0, 0));
+        assert_eq!(store.fetch(&id).unwrap(), doc);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

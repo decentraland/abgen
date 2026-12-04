@@ -284,11 +284,7 @@ fn upload_scene_sources(
             eprintln!("output: {file} not in entity content, skipping scene-source upload");
             continue;
         };
-        let url = format!(
-            "{}/contents/{hash}",
-            outcome.content_server.trim_end_matches('/')
-        );
-        let bytes = match catalyst::get_bytes(agent, &url) {
+        let bytes = match catalyst::get_content(agent, &outcome.content_server, hash) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("output: failed to fetch scene source {file}: {e:#}");

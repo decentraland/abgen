@@ -127,7 +127,7 @@ restore it - it never fetches or re-downloads:
 | `ABGEN_OUT_ROOT` | `./data/ab-generator/out` | corpus root served + JIT write-back target (may start empty) |
 | `ABGEN_CATALYST_URL` | `http://127.0.0.1:5141/content` | content server (standalone: `https://peer.decentraland.org/content`) |
 | `ABGEN_CONTENT_DISK` | unset | optional local content-store root (disk-first client) |
-| `ABGEN_CACHE_DIR` | `./abgen-serve-cache` | JIT conversion cache |
+| `ABGEN_CACHE_DIR` | `./abgen-serve-cache` | JIT conversion cache (downloaded content lives in its `content-v2/`; the old `content/` is left in place and can be removed by hand; see Content integrity) |
 | `ABGEN_VERSION` | `v49` | advertised AB version |
 | `ABGEN_MANIFEST_CONTENT_SERVER_URL` | `https://peer.decentraland.org/content` | `contentServerUrl` stamped into manifests |
 | `ABGEN_ROOT` | repo root | root containing `template/` |
@@ -193,6 +193,44 @@ through a rebuild it had no use for, and every wearable-driven bump did the same
   is only known after the entity doc is fetched and the gate deliberately runs before that. Safe
   while the two are distinct strings: a manifest carries whichever version wrote it, so a bump of
   either stops matching.
+
+### Content integrity
+
+Everything fetched from a content server by CID is checked against that CID before it is stored,
+cached or converted (`crate/src/content_hash.rs`: `Qm...` UnixFS CIDv0 and `ba...` CIDv1, single
+raw leaf or multi-chunk DAG). Outputs are keyed by those CIDs and reused by later conversions, so
+bytes that are not the named content are refused for that file: an error naming the CID and the
+server host, treated like a failed download of that file, never written to the store or cache. A
+bare SHA-256 `Qm` id is also accepted, except for the bytes of a UnixFS file block (the wrapper or
+link block of an `ipfs add`), which are not the file.
+
+An entity is converted from its entity file fetched by its id and verified against it, also when
+it was found by pointer; the `/entities/active` answer only supplies the id. In a bulk pointer
+lookup (wearable collections) a member whose entity file is missing or does not match is skipped
+with a warning, so its pointers come back unresolved.
+
+Preview ids (`b64-` followed by base64, paths on a local preview server) are not CIDs. They are accepted
+unverified only when the server they come from is this machine (`localhost`, 127.0.0.0/8, `::1`),
+and refused from any other host, so a preview server reached through a container host address is
+refused too. A canonical CID is verified from every host, loopback included. A preview
+entity found by pointer is used as the loopback server answered it (it has no entity file to
+check); a CID entity is always rebuilt from its verified file.
+Any other id that is not a `Qm...`/`ba...` CID is refused. The Lambda cannot take the loopback
+case: it accepts only `https` content servers with a public DNS name from its allowlist.
+
+The downloaded-content store is `content-v2/` under `ABGEN_CACHE_DIR`. Every file with a CID id in
+it was verified when written; a preview id's file is as the preview server or the operator's
+`--local` directory gave it. The `content/` directory of earlier versions is not read by this
+version and is never deleted or renamed automatically, because it can also be an operator's batch
+store, a `--local` root or a live store of another instance; when it exists, startup logs one line
+saying so, and it can be removed by hand when nothing else uses it.
+The `--local` / `ABGEN_CONTENT_ROOT` stores are directories the operator supplies: a file whose id
+is a canonical CID is checked before it is used or copied, any other id is taken as given
+(downloads into them are verified). A store that already holds content files (for example
+one filled by an earlier version) is reused by `worlds::fetch_to_store` without rechecking them.
+
+Not verified: in `abgen-corpus` collection mode the file-to-hash mapping and the wearable id come
+from the lambdas answer; the bytes are verified against the hashes, the mapping is not.
 
 ### Per-asset-type cache keys (recipes)
 `AB_VERSION` prefixes every space key, so bumping it orphans every bundle of every type at once —

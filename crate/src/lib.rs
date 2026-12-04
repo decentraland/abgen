@@ -64,6 +64,7 @@ pub mod cabname;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod catalyst;
 pub mod clihelp;
+pub mod content_hash;
 pub mod dates;
 pub mod decode_cache;
 pub mod detmath;
