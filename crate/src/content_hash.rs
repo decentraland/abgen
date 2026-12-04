@@ -104,7 +104,12 @@ fn base58(data: &[u8]) -> String {
     }
     let mut out = String::with_capacity(zeros + digits.len());
     out.extend(std::iter::repeat_n('1', zeros));
-    out.extend(digits.iter().rev().map(|d| char::from(BASE58[usize::from(*d)])));
+    out.extend(
+        digits
+            .iter()
+            .rev()
+            .map(|d| char::from(BASE58[usize::from(*d)])),
+    );
     out
 }
 
@@ -226,9 +231,8 @@ pub fn is_canonical_cid(s: &str) -> bool {
     if bytes.is_empty() || bytes.len() > 100 {
         return false;
     }
-    let v0 = bytes.len() == 46
-        && s.starts_with("Qm")
-        && bytes[2..].iter().all(|b| BASE58.contains(b));
+    let v0 =
+        bytes.len() == 46 && s.starts_with("Qm") && bytes[2..].iter().all(|b| BASE58.contains(b));
     let v1 = s.starts_with("ba")
         && bytes.len() >= 58
         && bytes[2..]
@@ -244,17 +248,121 @@ pub fn verify_hash(data: &[u8], expected: &str) -> bool {
         return false;
     }
     if expected.starts_with("Qm") {
-        hash_v0_unixfs(data) == expected || hash_v0_sha256(data) == expected
+        hash_v0_unixfs(data) == expected
+            || (hash_v0_sha256(data) == expected && !is_unixfs_file_block(data))
     } else {
         hash_v1(data) == expected
     }
+}
+
+fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let byte = *buf.get(*pos)?;
+        *pos += 1;
+        if shift >= 64 {
+            return None;
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+        shift += 7;
+    }
+}
+
+fn read_len_delimited<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let len = usize::try_from(read_varint(buf, pos)?).ok()?;
+    let end = pos.checked_add(len)?;
+    let field = buf.get(*pos..end)?;
+    *pos = end;
+    Some(field)
+}
+
+/// Whether `block` is, byte for byte, a DAG-PB node (links, then data) whose data is a UnixFS
+/// message of type Raw or File: the wrapper `ipfs add` makes around a one-chunk file, or the
+/// link block that roots a larger one. Such a block hashes to the file's `Qm` id as a bare
+/// SHA-256, but it is not the file, so it must not pass for it. The decoder is strict: any byte
+/// that does not fit the encoding makes the answer "no", which is what ordinary files (GLB,
+/// PNG, JSON, scripts, text) do from their first bytes.
+fn is_unixfs_file_block(block: &[u8]) -> bool {
+    unixfs_file_message(block).is_some()
+}
+
+fn unixfs_file_message(block: &[u8]) -> Option<()> {
+    let mut pos = 0;
+    let mut message: Option<&[u8]> = None;
+    while pos < block.len() {
+        match read_varint(block, &mut pos)? {
+            0x12 if message.is_none() => {
+                read_len_delimited(block, &mut pos)?;
+            }
+            0x0a if message.is_none() => message = Some(read_len_delimited(block, &mut pos)?),
+            _ => return None,
+        }
+    }
+    let message = message?;
+    let mut pos = 0;
+    let mut kind = None;
+    while pos < message.len() {
+        let tag = read_varint(message, &mut pos)?;
+        match tag & 7 {
+            0 => {
+                let value = read_varint(message, &mut pos)?;
+                if tag >> 3 == 1 {
+                    kind = Some(value);
+                }
+            }
+            2 => {
+                read_len_delimited(message, &mut pos)?;
+            }
+            _ => return None,
+        }
+    }
+    matches!(kind, Some(0 | 2)).then_some(())
+}
+
+/// Whether `host` (a host, or host and port, as `url_host` returns) is this machine: `localhost`
+/// or a loopback address (127.0.0.0/8, `::1`).
+pub fn is_loopback_host(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(inner) => inner.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The one place preview ids are decided. A preview id (`b64-...`, a path on a local preview
+/// server, not a CID) names no content, so it is accepted unverified only when `host` is this
+/// machine; from any other host it is refused. A canonical CID is never decided here: it is
+/// always verified.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn preview_id_accepted(id: &str, host: &str) -> bool {
+    crate::naming::is_content_versioned_id(id) && is_loopback_host(host)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn preview_id_accepted(_id: &str, _host: &str) -> bool {
+    false
+}
+
+/// Whether bytes read from an operator's own local store may stand for `id`: a canonical CID
+/// must match; any other id (a preview id) is taken as given.
+pub fn local_bytes_ok(data: &[u8], id: &str) -> bool {
+    !is_canonical_cid(id) || verify_hash(data, id)
 }
 
 /// The host (and port) of an absolute URL, for messages.
 pub fn url_host(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    authority.rsplit_once('@').map_or(authority, |(_, host)| host)
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
 }
 
 /// Origins (host and port) of in-process test servers whose content the unit tests of other
@@ -287,6 +395,9 @@ pub fn ensure_matches(data: &[u8], cid: &str, source_url: &str) -> Result<()> {
         }
     }
     if !is_canonical_cid(cid) {
+        if preview_id_accepted(cid, url_host(source_url)) {
+            return Ok(());
+        }
         bail!(
             "content id {cid:?} from {} is not a CID (Qm... or ba...); refusing its bytes",
             url_host(source_url)
@@ -514,8 +625,14 @@ mod tests {
 
     #[test]
     fn url_hosts() {
-        assert_eq!(url_host("https://peer.example/content/contents/x"), "peer.example");
-        assert_eq!(url_host("http://u:p@h.example:8080/c?q=1"), "h.example:8080");
+        assert_eq!(
+            url_host("https://peer.example/content/contents/x"),
+            "peer.example"
+        );
+        assert_eq!(
+            url_host("http://u:p@h.example:8080/c?q=1"),
+            "h.example:8080"
+        );
         assert_eq!(url_host("h.example/c"), "h.example");
     }
 
@@ -538,5 +655,89 @@ mod tests {
             "http://h/x"
         )
         .is_ok());
+    }
+    #[test]
+    fn bare_sha256_qm_ids_refuse_the_unixfs_blocks_but_take_ordinary_bytes() {
+        // The wrapper block of a one-chunk file hashes to the file's Qm id.
+        let file = b"one chunk of file data".to_vec();
+        let id = hash_v0_unixfs(&file);
+        let wrapper = pb_node(&unixfs_leaf(&file), &[]);
+        assert_eq!(hash_v0_sha256(&wrapper), id);
+        assert!(verify_hash(&file, &id));
+        assert!(!verify_hash(&wrapper, &id));
+
+        // So does the root link block of a multi-chunk file.
+        let big = pattern(CHUNK_SIZE * 3);
+        let big_id = hash_v0_unixfs(&big);
+        let leaves: Vec<Node> = big.chunks(CHUNK_SIZE).map(v0_leaf).collect();
+        let root = pb_node(&unixfs_interior(big.len() as u64, &leaves), &leaves);
+        assert_eq!(hash_v0_sha256(&root), big_id);
+        assert!(verify_hash(&big, &big_id));
+        assert!(!verify_hash(&root, &big_id));
+
+        // Ordinary bytes under their bare SHA-256 id are accepted.
+        let ordinary: [&[u8]; 6] = [
+            b"hello world",
+            b"",
+            b"glTF\x02\x00\x00\x00 binary glb header",
+            b"\x89PNG\r\n\x1a\n image bytes",
+            br#"{"type":"scene","content":[]}"#,
+            b"export function main() {}\n",
+        ];
+        for bytes in ordinary {
+            assert!(verify_hash(bytes, &hash_v0_sha256(bytes)), "{bytes:?}");
+            assert!(!is_unixfs_file_block(bytes), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn loopback_hosts() {
+        for host in [
+            "localhost",
+            "LOCALHOST:8000",
+            "127.0.0.1",
+            "127.8.9.1:80",
+            "[::1]:80",
+            "[::1]",
+        ] {
+            assert!(is_loopback_host(host), "{host}");
+        }
+        for host in [
+            "peer.example",
+            "localhost.example.com",
+            "10.0.0.1",
+            "0.0.0.0:80",
+            "128.0.0.1",
+            "[2606:4700::1111]:443",
+            "",
+        ] {
+            assert!(!is_loopback_host(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn preview_ids_are_accepted_only_from_loopback() {
+        let preview = "b64-L3MvbS5nbGIAMTIzLWhvc3Q=";
+        assert!(preview_id_accepted(preview, "127.0.0.1:8000"));
+        assert!(preview_id_accepted(preview, "localhost:8000"));
+        assert!(!preview_id_accepted(preview, "peer.example"));
+        assert!(!preview_id_accepted(preview, "10.0.0.5:8000"));
+        // Not a preview id, whatever the host.
+        assert!(!preview_id_accepted("payload", "127.0.0.1"));
+        assert!(!preview_id_accepted("b64-cC1o", "127.0.0.1"));
+        // The rule is in `ensure_matches`: a canonical CID is verified from loopback too.
+        let cid = "bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e";
+        assert!(ensure_matches(b"tampered", cid, "http://127.0.0.1:1/contents/x").is_err());
+        assert!(ensure_matches(b"x", preview, "http://127.0.0.1:1/contents/x").is_ok());
+        assert!(ensure_matches(b"x", preview, "https://peer.example/contents/x").is_err());
+    }
+
+    #[test]
+    fn local_store_bytes_must_match_a_canonical_cid() {
+        let cid = "bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e";
+        assert!(local_bytes_ok(b"hello world", cid));
+        assert!(!local_bytes_ok(b"hello world!", cid));
+        assert!(local_bytes_ok(b"anything", "b64-L3MvbS5nbGIAMTIzLWhvc3Q="));
+        assert!(local_bytes_ok(b"anything", "qmglb"));
     }
 }

@@ -51,7 +51,7 @@ all hits.
 |-----|---------|---------|
 | `PLATFORMS` | `windows,mac` | build targets per entity, in order |
 | `AB_VERSION` | `v49` | manifest/key version tag |
-| `ABGEN_CACHE_DIR` | `$TMPDIR/abgen-cache` | content download cache (point at `/tmp` on Lambda); downloads are verified against their CID and kept in `content-v2/` |
+| `ABGEN_CACHE_DIR` | `$TMPDIR/abgen-cache` | content download cache (point at `/tmp` on Lambda); downloads are verified against their CID and kept in `content-v2/` (the old `content/` is removed at startup) |
 | `CONTENT_SERVER_URL` | foundation catalyst | fallback when the event carries none |
 | `OUT_ROOT` | `$TMPDIR/abgen-lambda-out` | local conversion output root |
 | `ABGEN_S3_ENDPOINT` | — | S3 endpoint (e.g. `https://s3.us-east-1.amazonaws.com`); **required to enable publishing** — unset leaves output on disk only |

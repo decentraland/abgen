@@ -105,7 +105,10 @@ mod tests {
 
         let bad = serve(b"other bytes".to_vec());
         let err = format!("{:#}", get_content(&agent, &bad, &cid).unwrap_err());
-        assert!(err.contains(&cid) && err.contains("does not match"), "{err}");
+        assert!(
+            err.contains(&cid) && err.contains("does not match"),
+            "{err}"
+        );
         assert!(err.contains("127.0.0.1"), "{err}");
     }
 

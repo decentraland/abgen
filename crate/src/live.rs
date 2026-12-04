@@ -396,8 +396,9 @@ impl Proxy {
 
     /// Makes the content named by `hash` available in the content store. What is fetched from the
     /// content server is verified against `hash` by `CatalystClient::fetch_content` before it is
-    /// written here; a file already here was written the same way (see `content-v2` in `new`).
-    /// The operator's own `--local` directory is read as given, like the client's local store.
+    /// written here. A file copied from the operator's `--local` directory is checked first when
+    /// its id is a canonical CID; any other id (a preview id) is copied as given. A file already
+    /// here was written that way (see `content-v2` in `new`).
     pub(crate) fn ensure_content(&self, hash: &str) -> Result<()> {
         if self.content.exists(hash) {
             if let Some(c) = self.jit() {
@@ -415,7 +416,7 @@ impl Proxy {
         }
         if let Some(local) = &self.local {
             if let Ok(b) = local.fetch(hash) {
-                if !b.is_empty() {
+                if !b.is_empty() && crate::content_hash::local_bytes_ok(&b, hash) {
                     self.content.write(hash, &b)?;
                     self.record_content(hash, b.len());
                     return Ok(());
@@ -1794,6 +1795,30 @@ fn prune_stale_bundles(
     }
 }
 
+/// Removes `<cache_root>/content`, the unverified content directory of earlier versions, on a
+/// background thread: best effort, never blocking startup, one log line. A directory that is
+/// the operator's `--local` store is left alone.
+fn remove_legacy_content(cache_root: &Path, local_root: Option<&str>) {
+    let old = cache_root.join("content");
+    if !old.is_dir() {
+        return;
+    }
+    let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    if local_root.is_some_and(|local| same(&old, Path::new(local))) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("abgen-legacy-content".to_string())
+        .spawn(move || match std::fs::remove_dir_all(&old) {
+            Ok(()) => tracing::info!(path = %old.display(), "removed the unverified content cache of an earlier version"),
+            Err(e) => tracing::info!(path = %old.display(), error = %e, "could not fully remove the unverified content cache of an earlier version"),
+        });
+    drop(spawned);
+}
+
 fn build_id() -> String {
     let mut buf: Vec<u8> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -1888,11 +1913,14 @@ impl Proxy {
         let bid = build_id();
         let date = cfg.date.unwrap_or_else(|| iso_from_build_id(&bid));
         let cache_root = PathBuf::from(&cfg.cache_dir);
-        // `content-v2`: every file in it was verified against its CID when written (`ensure_content`,
-        // `refresh_entity_content`). Files in the `content` directory of earlier versions were
-        // not, and are never read, so a cache directory that outlives an upgrade cannot feed a
-        // conversion bytes that were never checked. Remove `content` to reclaim its space.
+        // `content-v2`: every file in it with a canonical CID for an id was verified against it
+        // when written (`ensure_content`, `refresh_entity_content`); a preview id's file comes
+        // from a loopback preview server or the operator's `--local` directory, as given. Files
+        // in the `content` directory of earlier versions were not verified and are never read,
+        // so a cache directory that outlives an upgrade cannot feed a conversion bytes that were
+        // never checked. That directory is removed in the background (`remove_legacy_content`).
         let content = LocalContentStore::new(cache_root.join("content-v2"));
+        remove_legacy_content(&cache_root, cfg.local_root.as_deref());
         let digests_dir = cache_root.join("content-digests");
         let bundle_dir = cache_root.join("bundles").join(&bid[..16.min(bid.len())]);
         let _ = std::fs::create_dir_all(&bundle_dir);
@@ -3383,6 +3411,85 @@ mod prune_tests {
         assert!(!dir.join("xn-unknown").exists());
         assert!(!dir.join("HASHA_mac").exists());
         assert!(dir.join("HASHB_mac").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn ensure_content_refuses_bytes_that_are_not_their_cid_and_stores_matching_ones() {
+        let good = crate::content_hash::hash_v1(b"real bytes");
+        let bad = crate::content_hash::hash_v1(b"expected bytes");
+        let (chost, _) = stub::serve_verified(vec![
+            (format!("/contents/{good}"), 200, b"real bytes".to_vec()),
+            (format!("/contents/{bad}"), 200, b"planted bytes".to_vec()),
+        ]);
+        let (shost, _) = stub::serve(vec![]);
+        let dir = temp_cache("ensure-verify");
+        let proxy = stub::stub_proxy_at(&shost, &format!("http://{chost}"), true, &dir);
+        proxy.ensure_content(&good).unwrap();
+        assert_eq!(proxy.content.fetch(&good).unwrap(), b"real bytes");
+        let err = format!("{:#}", proxy.ensure_content(&bad).unwrap_err());
+        assert!(err.contains("does not match"), "{err}");
+        assert!(!proxy.content.exists(&bad));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_content_copies_a_local_preview_id_as_given() {
+        let local_dir = temp_cache("ensure-local-src");
+        let local = LocalContentStore::new(&local_dir);
+        local.write("qmpreviewish", b"as given").unwrap();
+        let dir = temp_cache("ensure-local");
+        let cfg = ProxyConfig {
+            catalyst_url: "http://127.0.0.1:9".to_string(),
+            cache_dir: dir.to_string_lossy().into_owned(),
+            local_root: Some(local_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let proxy = Proxy::new(cfg);
+        proxy.ensure_content("qmpreviewish").unwrap();
+        assert_eq!(proxy.content.fetch("qmpreviewish").unwrap(), b"as given");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&local_dir);
+    }
+
+    #[test]
+    fn content_store_moves_to_content_v2_and_the_old_directory_is_removed() {
+        let dir = temp_cache("v2-move");
+        let old = dir.join("content");
+        std::fs::create_dir_all(old.join("ab")).unwrap();
+        std::fs::write(old.join("ab").join("legacy"), b"unverified").unwrap();
+        let cfg = ProxyConfig {
+            catalyst_url: "http://127.0.0.1:9".to_string(),
+            cache_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let proxy = Proxy::new(cfg);
+        assert_eq!(proxy.cache_roots().0, dir.join("content-v2"));
+        assert!(!proxy.content.exists("legacy"));
+        for _ in 0..100 {
+            if !old.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(!old.exists(), "the old content directory is removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_old_content_directory_is_kept_when_it_is_the_local_store() {
+        let dir = temp_cache("v2-keep");
+        let old = dir.join("content");
+        let local = LocalContentStore::new(&old);
+        local.write("qmkeep", b"operator file").unwrap();
+        let cfg = ProxyConfig {
+            catalyst_url: "http://127.0.0.1:9".to_string(),
+            cache_dir: dir.to_string_lossy().into_owned(),
+            local_root: Some(old.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let _proxy = Proxy::new(cfg);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(local.exists("qmkeep"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

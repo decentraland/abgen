@@ -413,11 +413,8 @@ mod tests {
     fn scene_entity_file_must_be_the_content_its_id_names() {
         let doc = entity_doc(&[]);
         let id = crate::content_hash::hash_v1(&doc);
-        let (host, _) = crate::live::stub::serve_verified(vec![(
-            format!("/contents/{id}"),
-            200,
-            doc.clone(),
-        )]);
+        let (host, _) =
+            crate::live::stub::serve_verified(vec![(format!("/contents/{id}"), 200, doc.clone())]);
         let url = format!("http://{host}/contents/{id}");
         let entity = entity_from_url(&url, &id, 5).unwrap();
         assert_eq!(entity["id"], id.as_str());
@@ -443,7 +440,11 @@ mod tests {
         let (host, _) = crate::live::stub::serve_verified(vec![
             (format!("/contents/{id}"), 200, doc.clone()),
             (format!("/contents/{good_id}"), 200, b"good-bytes".to_vec()),
-            (format!("/contents/{bad_id}"), 200, b"planted-bytes".to_vec()),
+            (
+                format!("/contents/{bad_id}"),
+                200,
+                b"planted-bytes".to_vec(),
+            ),
         ]);
         let scene = WorldScene {
             entity_id: id.clone(),
@@ -482,11 +483,8 @@ mod tests {
     fn store_fill_replaces_a_stored_entity_file_that_is_not_its_id() {
         let doc = entity_doc(&[]);
         let id = crate::content_hash::hash_v1(&doc);
-        let (host, _) = crate::live::stub::serve_verified(vec![(
-            format!("/contents/{id}"),
-            200,
-            doc.clone(),
-        )]);
+        let (host, _) =
+            crate::live::stub::serve_verified(vec![(format!("/contents/{id}"), 200, doc.clone())]);
         let scene = WorldScene {
             entity_id: id.clone(),
             base_url: format!("http://{host}/contents/"),

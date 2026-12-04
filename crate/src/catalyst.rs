@@ -324,8 +324,20 @@ impl CatalystClient {
             store
                 .fetch(content_hash)
                 .map_err(|e| anyhow!("local content store has no CID {content_hash}: {e}"))
+                .and_then(|bytes| {
+                    if crate::content_hash::local_bytes_ok(&bytes, content_hash) {
+                        Ok(bytes)
+                    } else {
+                        Err(anyhow!(
+                            "local content store file for {content_hash} does not match its CID"
+                        ))
+                    }
+                })
         } else {
-            self.get_verified(&format!("{}/contents/{content_hash}", self.base), content_hash)
+            self.get_verified(
+                &format!("{}/contents/{content_hash}", self.base),
+                content_hash,
+            )
         };
         match primary {
             Ok(bytes) => {
@@ -543,17 +555,31 @@ impl CatalystClient {
     }
 
     /// The active entities at `pointers`, each read from its entity file and verified against
-    /// its id (see `verified_entity`). A mismatch fails the whole lookup.
+    /// its id (see `verified_entity`). A member whose entity file is missing or does not match
+    /// its id is skipped with a warning naming the id and the host, and the others are returned:
+    /// its pointers are then absent from the result, as for a pointer nothing is deployed at.
     pub fn resolve_entities(&self, pointers: &[String]) -> Result<Vec<Scene>> {
         use rayon::prelude::*;
         if pointers.is_empty() {
             return Ok(Vec::new());
         }
         let answers = self.active_by_pointers(pointers)?;
-        answers
+        Ok(answers
             .par_iter()
-            .map(|answer| self.verified_entity(answer))
-            .collect()
+            .filter_map(|answer| match self.verified_entity(answer) {
+                Ok(scene) => Some(scene),
+                Err(e) => {
+                    let id = answer.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                    tracing::warn!(
+                        entity = %id,
+                        host = %crate::content_hash::url_host(&self.base),
+                        error = %format!("{e:#}"),
+                        "entity skipped: its entity file could not be verified"
+                    );
+                    None
+                }
+            })
+            .collect())
     }
 
     /// The active entities at `pointers` as the server describes them. For discovery only (which
@@ -941,7 +967,12 @@ mod tests {
     #[test]
     fn ids_that_are_not_canonical_cids_are_refused() {
         let (base, _) = serve_routes(vec![("/contents/payload".to_string(), b"x".to_vec())]);
-        let err = format!("{:#}", CatalystClient::new(&base).fetch_content("payload").unwrap_err());
+        let err = format!(
+            "{:#}",
+            CatalystClient::new(&base)
+                .fetch_content("payload")
+                .unwrap_err()
+        );
         assert!(err.contains("is not a CID"), "{err}");
     }
 
@@ -991,7 +1022,10 @@ mod tests {
 
         let forged = entity_file("bafkreievil");
         let (base, _) = serve_routes(vec![(contents(&id), forged)]);
-        let err = format!("{:#}", CatalystClient::new(&base).fetch_entity(&id).unwrap_err());
+        let err = format!(
+            "{:#}",
+            CatalystClient::new(&base).fetch_entity(&id).unwrap_err()
+        );
         assert!(err.contains("does not match"), "{err}");
         assert!(CatalystClient::new(&base).resolve_scene(&id).is_err());
     }
@@ -1019,14 +1053,19 @@ mod tests {
         for scene in [
             client.resolve_scene("0,0").unwrap(),
             client.fetch_active_entity_by_id(&id).unwrap(),
-            client.resolve_entities(&["0,0".to_string()]).unwrap().remove(0),
+            client
+                .resolve_entities(&["0,0".to_string()])
+                .unwrap()
+                .remove(0),
         ] {
             assert_eq!(scene.entity_id, id);
             assert_eq!(scene.content[0].hash, "bafkreigood");
             assert_eq!(scene.metadata["main"], "a.glb");
         }
         // Discovery alone reports what the server says, and is never a conversion input.
-        let listed = client.resolve_entities_unverified(&["0,0".to_string()]).unwrap();
+        let listed = client
+            .resolve_entities_unverified(&["0,0".to_string()])
+            .unwrap();
         assert_eq!(listed[0].content[0].hash, "bafkreiswapped");
     }
 
@@ -1035,13 +1074,74 @@ mod tests {
         let id = crate::content_hash::hash_v1(&entity_file("bafkreigood"));
         let answer = serde_json::json!([{"id": id, "type": "scene", "pointers": ["0,0"]}]);
         let (base, _) = serve_routes(vec![
-            ("/entities/active".to_string(), answer.to_string().into_bytes()),
+            (
+                "/entities/active".to_string(),
+                answer.to_string().into_bytes(),
+            ),
             (contents(&id), entity_file("bafkreievil")),
         ]);
         let client = CatalystClient::new(&base);
         assert!(client.resolve_scene("0,0").is_err());
         assert!(client.fetch_active_entity_by_id(&id).is_err());
-        assert!(client.resolve_entities(&["0,0".to_string()]).is_err());
+        assert!(client
+            .resolve_entities(&["0,0".to_string()])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn resolve_entities_skips_a_member_that_does_not_verify_and_returns_the_rest() {
+        let good_doc = entity_file("bafkreigood");
+        let good = crate::content_hash::hash_v1(&good_doc);
+        let forged = crate::content_hash::hash_v1(&entity_file("bafkreiwanted"));
+        let absent = crate::content_hash::hash_v1(&entity_file("bafkreiabsent"));
+        let answer = serde_json::json!([
+            {"id": forged, "type": "wearable", "pointers": ["urn:a"]},
+            {"id": good, "type": "wearable", "pointers": ["urn:b"]},
+            {"id": absent, "type": "wearable", "pointers": ["urn:c"]},
+        ]);
+        let (base, _) = serve_routes(vec![
+            (
+                "/entities/active".to_string(),
+                answer.to_string().into_bytes(),
+            ),
+            (contents(&forged), entity_file("bafkreievil")),
+            (contents(&good), good_doc),
+        ]);
+        let got = CatalystClient::new(&base)
+            .resolve_entities(&[
+                "urn:a".to_string(),
+                "urn:b".to_string(),
+                "urn:c".to_string(),
+            ])
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].entity_id, good);
+        assert_eq!(got[0].pointers, vec!["0,0".to_string()]);
+    }
+
+    #[test]
+    fn preview_ids_pass_from_loopback_and_canonical_cids_still_verify() {
+        let preview = "b64-L3MvbS5nbGIAMTIzLWhvc3Q=";
+        let (base, _) = serve_routes(vec![
+            (contents(preview), b"preview file".to_vec()),
+            (contents(SHARED_CID), b"tampered".to_vec()),
+        ]);
+        let client = CatalystClient::new(&base);
+        assert_eq!(client.fetch_content(preview).unwrap(), b"preview file");
+        assert!(client.fetch_content(SHARED_CID).is_err());
+    }
+
+    #[test]
+    fn a_local_store_file_that_is_not_its_canonical_cid_is_refused() {
+        let dir = temp_dir("localstore");
+        let store = crate::local_store::LocalContentStore::new(&dir);
+        store.write(SHARED_CID, b"tampered").unwrap();
+        store.write("qmmadeup", b"fixture").unwrap();
+        let client = CatalystClient::new("http://127.0.0.1:9").with_local_store(store);
+        assert!(client.fetch_content(SHARED_CID).is_err());
+        assert_eq!(client.fetch_content("qmmadeup").unwrap(), b"fixture");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1051,7 +1151,10 @@ mod tests {
         let other = crate::content_hash::hash_v1(&entity_file("bafkreiother"));
         let answer = serde_json::json!([{"id": other, "type": "scene"}]);
         let (base, _) = serve_routes(vec![
-            ("/entities/active".to_string(), answer.to_string().into_bytes()),
+            (
+                "/entities/active".to_string(),
+                answer.to_string().into_bytes(),
+            ),
             (contents(&other), entity_file("bafkreiother")),
         ]);
         let err = format!(
