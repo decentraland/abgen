@@ -657,6 +657,27 @@ mod tests {
         assert!(err.to_string().contains("read-only"));
     }
 
+    /// With path-style addressing a `bucket/sub-path` setting puts every object under the
+    /// sub-path, while the headers still follow the key the caller names: a manifest stays
+    /// uncached and a bundle immutable, whatever the sub-path is.
+    #[test]
+    fn a_sub_path_in_the_bucket_setting_prefixes_the_path_and_not_the_key() {
+        let mut space = test_space(false, None);
+        space.host = "s3.example.com".to_string();
+        space.bucket = Some("bucket/sub-path".to_string());
+        space.path_style = true;
+
+        for (key, cache_control) in [
+            ("manifest/bafkentity_windows.json", NO_CACHE),
+            ("bevy/manifest/bafkentity.json", NO_CACHE),
+            ("LOD/lod-reuse/by-inputs/abcd.json", NO_CACHE),
+            ("v1/assets/bafkfile_windows", IMMUTABLE_BUNDLE),
+        ] {
+            assert_eq!(space.path(key), format!("/bucket/sub-path/{key}"));
+            assert_eq!(object_headers(key).cache_control, cache_control, "{key}");
+        }
+    }
+
     fn capture_one_request(
         listener: std::net::TcpListener,
         out: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
