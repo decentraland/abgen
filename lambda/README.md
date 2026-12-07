@@ -55,7 +55,7 @@ all hits.
 | `CONTENT_SERVER_URL` | foundation catalyst | fallback when the event carries none |
 | `OUT_ROOT` | `$TMPDIR/abgen-lambda-out` | local conversion output root |
 | `ABGEN_S3_ENDPOINT` | — | S3 endpoint (e.g. `https://s3.us-east-1.amazonaws.com`); **required to enable publishing** — unset leaves output on disk only |
-| `ABGEN_S3_BUCKET` | — | CDN bucket name |
+| `ABGEN_S3_BUCKET` | — | CDN bucket name. With path-style addressing it may carry a sub-path (`bucket/sub-path`): every object then lives under the sub-path, with the headers of its own key |
 | `ABGEN_S3_REGION` | `AWS_REGION` → `us-east-1` | bucket region |
 | `ABGEN_S3_PATH_STYLE` | off | path-style addressing (minio/localstack) |
 | `ABGEN_S3_READ_ONLY` | off | probe/reuse without writing (dry runs) |
