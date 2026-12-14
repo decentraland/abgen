@@ -268,6 +268,7 @@ fn ids_and_paths_refuse_traversal_and_previews() {
     }
     assert!(is_prefix("t1") && is_prefix("m12") && is_prefix("g1z9") && is_prefix("t1z19"));
     assert!(is_prefix("t1e2") && is_prefix("t1z9e2") && is_prefix("m1e0"));
+    assert!(is_prefix("a1") && is_prefix("a1e2") && !is_prefix("a") && !is_prefix("a1/x"));
     assert!(key_path(root, "bevy/contents/bafkreiabc").is_none());
     assert!(key_path(root, "bevy/t1/a/b").is_none());
     assert_eq!(manifest_key("e"), "bevy/manifest/e.json");
@@ -293,6 +294,9 @@ fn lane_prefixes_follow_generations_and_the_zstd_level() {
     assert_eq!(Class::Texture.prefix(9, None), format!("t{TEX_GEN}z9"));
     assert_eq!(Class::Mesh.prefix(9, None), format!("m{MESH_GEN}"));
     assert_eq!(Class::Glb.prefix(3, None), format!("g{GLB_GEN}z3"));
+    // Audio has no KTX2 inside, so the Zstandard level is not part of its prefix.
+    assert_eq!(Class::Audio.prefix(9, None), format!("a{AUDIO_GEN}"));
+    assert_eq!(Class::Audio.prefix(d, Some(4)), format!("a{AUDIO_GEN}e4"));
     // Off the `g3` the class had when it was named after the texture generation.
     assert_ne!(Class::Glb.prefix(d, None), "g3");
     // The epoch goes last, on every class.
@@ -303,6 +307,7 @@ fn lane_prefixes_follow_generations_and_the_zstd_level() {
         Class::Texture.prefix(9, Some(9999)),
         Class::Mesh.prefix(d, Some(7)),
         Class::Glb.prefix(3, Some(1)),
+        Class::Audio.prefix(d, Some(1)),
     ] {
         assert!(is_prefix(&p), "{p}");
     }
@@ -365,6 +370,23 @@ fn lane_prefixes_follow_generations_and_the_zstd_level() {
     ));
     let old = Manifest { v: 1, ..m.clone() };
     assert!(!old.is_current(&lanes));
+    // Audio is off by default; turning it on adds its lane, so a manifest built without it
+    // is not current until it is rebuilt, and one built with it is current either way.
+    let audio_lanes = BuildOptions {
+        audio: true,
+        ..BuildOptions::default()
+    }
+    .lanes();
+    assert_eq!(audio_lanes.len(), lanes.len() + 1);
+    assert_eq!(audio_lanes["audio"], format!("a{AUDIO_GEN}"));
+    assert_eq!(audio_lanes["audio"], "a1");
+    assert!(!m.is_current(&audio_lanes));
+    let with_audio = Manifest {
+        lanes: audio_lanes.clone(),
+        ..m.clone()
+    };
+    assert!(with_audio.is_current(&audio_lanes) && with_audio.is_current(&lanes));
+    assert!(!BuildOptions::default().audio);
 }
 
 #[test]
@@ -1694,7 +1716,7 @@ fn entity_build_writes_cid_addressed_variants_and_a_deterministic_manifest() {
         let built = build_entity_variants(&scene, &lane, &out, opts).unwrap();
         (out, built)
     };
-    // Default: texture, `glb-br` model and GLB variants.
+    // Default: texture, `glb-br` model and GLB variants; audio is opt-in.
     assert_eq!(
         BuildOptions::default(),
         BuildOptions {
@@ -1703,6 +1725,7 @@ fn entity_build_writes_cid_addressed_variants_and_a_deterministic_manifest() {
             precompress_br: true,
             zstd_level: crate::ktx2_write::DEFAULT_ZSTD_LEVEL,
             epoch: None,
+            audio: false,
         }
     );
     // These runs look at textures only.
@@ -2207,4 +2230,134 @@ fn entity_build_code_bound_normal_and_world_skybox() {
     let sky = &c.entries["bafksky"][0];
     assert!(sky.path.ends_with("bafksky_srgb"), "{}", sky.path);
     assert_eq!((sky.width, sky.height), (Some(1024), Some(64)));
+}
+
+#[test]
+fn entity_build_adds_audio_variants_when_on() {
+    use super::audio::{decode_info, sine_wav, AUDIO_FORMAT};
+    use super::glbbr;
+    let stereo = sine_wav(2, 22_050, 0.4);
+    let mut blobs: HashMap<&str, Vec<u8>> = HashMap::new();
+    blobs.insert("bafkstereo", stereo);
+    blobs.insert("bafkmono", sine_wav(1, 22_050, 0.4));
+    blobs.insert("bafkjunk", vec![0x5a; 64]);
+    let scene = scene_of(
+        "bafkentitya",
+        &[
+            ("sounds/a.wav", "bafkstereo"),
+            // The extension is matched case-insensitively.
+            ("sounds/b.WAV", "bafkmono"),
+            ("sounds/c.mp3", "bafkjunk"),
+        ],
+    );
+    let fetches = std::sync::Mutex::new(Vec::<String>::new());
+    let counting = |h: &str| {
+        fetches.lock().unwrap().push(h.to_string());
+        blobs.get(h).cloned()
+    };
+    let probe = |_: &str| None;
+    let lane = Lane {
+        fetch: &counting,
+        probe: &probe,
+        stored: &|_: &str| -> Option<Vec<u8>> { None },
+        local_records: true,
+    };
+    let opts = BuildOptions {
+        audio: true,
+        ..BuildOptions::default()
+    };
+    let out = std::env::temp_dir().join(format!("abgen-bevy-audio-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    let built = build_entity_variants(&scene, &lane, &out, opts).unwrap();
+    assert!(built.incomplete.is_empty());
+    assert_eq!(built.manifest.lanes["audio"], "a1");
+    assert_eq!(
+        built.manifest.files["bafkstereo"],
+        vec!["bevy/a1/bafkstereo".to_string()]
+    );
+    assert_eq!(built.manifest.files.len(), 1);
+    let entry = &built.entries["bafkstereo"][0];
+    assert_eq!(
+        (entry.kind.as_str(), entry.format.as_str()),
+        ("audio", AUDIO_FORMAT)
+    );
+    assert_eq!(entry.format, "ogg-mono");
+    assert!(entry.width.is_none() && entry.mips.is_none());
+    let ogg_path = key_path(&out, &entry.path).unwrap();
+    let ogg = std::fs::read(&ogg_path).unwrap();
+    assert_eq!(&ogg[..4], b"OggS");
+    assert_eq!(cid_v1_raw_sha256(&ogg), entry.cid);
+    assert_eq!(ogg.len() as u64, entry.size);
+    let (channels, rate, _) = decode_info(&ogg).unwrap();
+    assert_eq!((channels, rate), (1, 22_050));
+    // No `.br` sidecar; bytes then record are listed for upload, and the record says so.
+    assert!(!glbbr::br_sidecar(&ogg_path).exists());
+    let ups: Vec<(&str, bool)> = built
+        .uploads
+        .iter()
+        .filter(|u| u.key.starts_with("bevy/a1/bafkstereo"))
+        .map(|u| (u.key.as_str(), u.record))
+        .collect();
+    assert_eq!(
+        ups,
+        vec![
+            ("bevy/a1/bafkstereo", false),
+            ("bevy/a1/bafkstereo.json", true)
+        ]
+    );
+    let rec =
+        Record::parse(&std::fs::read(key_path(&out, "bevy/a1/bafkstereo.json").unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(rec.variant.as_ref(), Some(entry));
+    assert!(!rec.br);
+    // A mono clip and a file the decoder rejects have final records and no variant.
+    for (hash, reason) in [("bafkmono", "already-mono"), ("bafkjunk", "undecodable")] {
+        assert!(!built.entries.contains_key(hash));
+        let rk = record_key(&format!("bevy/a1/{hash}"));
+        let r = Record::parse(&std::fs::read(key_path(&out, &rk).unwrap()).unwrap()).unwrap();
+        assert_eq!((r.variant, r.reason.as_deref()), (None, Some(reason)));
+    }
+    assert!(manifest_path(&out, "bafkentitya").unwrap().is_file());
+    let a = &built.stats.audio_variants;
+    assert_eq!((a.considered, a.variants), (3, 1));
+    assert_eq!(a.no_variant.get("already-mono"), Some(&1));
+    assert_eq!(a.no_variant.get("undecodable"), Some(&1));
+    assert_eq!(built.stats.reused_audio, 0);
+    assert!(built.stats.stages.audio_ns > 0);
+    assert_eq!(built.stats.unique_variants, 1);
+    assert!(built.stats.summary_json().get("audio_files").is_none());
+
+    // A second build reuses every outcome from the records: nothing is fetched or encoded.
+    fetches.lock().unwrap().clear();
+    let again = build_entity_variants(&scene, &lane, &out, opts).unwrap();
+    assert_eq!(again.manifest_bytes, built.manifest_bytes);
+    assert!(fetches.lock().unwrap().is_empty());
+    assert!(again.uploads.is_empty());
+    assert_eq!(again.stats.reused_audio, 3);
+    assert_eq!(again.stats.stages.audio_ns, 0);
+    let _ = std::fs::remove_dir_all(&out);
+
+    // Off (the default): audio gets nothing and the manifest has no audio lane.
+    let off = build_entity_variants(&scene, &lane, &out, BuildOptions::default()).unwrap();
+    assert!(off.manifest.files.is_empty());
+    assert!(!off.manifest.lanes.contains_key("audio"));
+    assert!(!out.join("bevy").join("a1").exists());
+    let _ = std::fs::remove_dir_all(&out);
+
+    // A clip that cannot be fetched is not final: no record, no manifest.
+    let missing = |_: &str| -> Option<Vec<u8>> { None };
+    let lane_missing = Lane {
+        fetch: &missing,
+        probe: &probe,
+        stored: &|_: &str| -> Option<Vec<u8>> { None },
+        local_records: true,
+    };
+    let gone = build_entity_variants(&scene, &lane_missing, &out, opts).unwrap();
+    assert_eq!(
+        gone.incomplete,
+        vec!["sounds/a.wav", "sounds/b.WAV", "sounds/c.mp3"]
+    );
+    assert!(!manifest_path(&out, "bafkentitya").unwrap().exists());
+    assert!(!out.join("bevy").join("a1").exists());
+    let _ = std::fs::remove_dir_all(&out);
 }

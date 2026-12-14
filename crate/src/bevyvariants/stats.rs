@@ -37,6 +37,8 @@ pub struct StageTimes {
     pub brotli_ns: u64,
     /// CID (sha256) plus writing the variant file (and its `.br` sidecar).
     pub hash_write_ns: u64,
+    /// Audio variant: decode, channel mean and Ogg Vorbis encode.
+    pub audio_ns: u64,
 }
 
 impl StageTimes {
@@ -53,6 +55,7 @@ impl StageTimes {
         self.zstd_ns += o.zstd_ns;
         self.brotli_ns += o.brotli_ns;
         self.hash_write_ns += o.hash_write_ns;
+        self.audio_ns += o.audio_ns;
     }
 
     pub fn total_ns(&self) -> u64 {
@@ -68,6 +71,7 @@ impl StageTimes {
             + self.zstd_ns
             + self.brotli_ns
             + self.hash_write_ns
+            + self.audio_ns
     }
 }
 
@@ -190,6 +194,31 @@ pub struct ModelStat {
     pub times: StageTimes,
 }
 
+/// One audio clip's `ogg-mono` outcome.
+#[derive(Clone, Debug, Serialize)]
+pub struct AudioStat {
+    pub hash: String,
+    pub file: String,
+    /// 0 when the variant was reused: the source was not fetched.
+    pub original_size: u64,
+    /// `ogg-mono`, or `None` with a `reason`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<&'static str>,
+    /// The variant's key (`bevy/{prefix}/{name}`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant_cid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<super::audio::NoAudioVariant>,
+    /// The outcome came from the key's record (probe hit): nothing was fetched or encoded.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reused: bool,
+    pub times: StageTimes,
+}
+
 /// One model's GLB variant (`g` class) outcome.
 #[derive(Clone, Debug, Serialize)]
 pub struct GlbStat {
@@ -271,6 +300,21 @@ pub struct ModelSummary {
     pub no_variant: BTreeMap<String, u64>,
 }
 
+/// The audio variants' (`a` class) totals.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AudioSummary {
+    /// Clips considered and their bytes.
+    pub considered: u64,
+    pub original_bytes: u64,
+    /// Clips that got a variant: count, their originals' bytes and the variants' bytes (built
+    /// here: a reused variant carries no original size).
+    pub variants: u64,
+    pub variants_original_bytes: u64,
+    pub variant_bytes: u64,
+    /// No-variant reason -> count.
+    pub no_variant: BTreeMap<String, u64>,
+}
+
 /// Count and bytes of one group.
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct CountBytes {
@@ -299,6 +343,7 @@ pub struct BuildStats {
     /// that were neither fetched nor encoded.
     pub reused_textures: u64,
     pub reused_models: u64,
+    pub reused_audio: u64,
     /// Variant files written by this build (reused ones excluded) and their bytes.
     pub unique_variants: u64,
     pub unique_variant_bytes: u64,
@@ -311,6 +356,9 @@ pub struct BuildStats {
     /// The GLB variants (`g`): totals and one row per model.
     pub glb_variants: GlbSummary,
     pub glb_files: Vec<GlbStat>,
+    /// The audio variants (`a`): totals and one row per clip.
+    pub audio_variants: AudioSummary,
+    pub audio_files: Vec<AudioStat>,
 }
 
 impl BuildStats {
@@ -445,6 +493,34 @@ impl BuildStats {
         self.glb_files = rows;
     }
 
+    /// Add the audio rows: totals and stage times.
+    pub fn add_audio(&mut self, rows: Vec<AudioStat>) {
+        let g = &mut self.audio_variants;
+        for a in &rows {
+            g.considered += 1;
+            g.original_bytes += a.original_size;
+            self.stages.add(&a.times);
+            if a.reused {
+                self.reused_audio += 1;
+            }
+            match (a.variant_size, a.reason) {
+                (Some(n), _) => {
+                    g.variants += 1;
+                    g.variants_original_bytes += a.original_size;
+                    g.variant_bytes += n;
+                }
+                (None, r) => {
+                    let key = r
+                        .and_then(|r| serde_json::to_value(r).ok())
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    *g.no_variant.entry(key).or_default() += 1;
+                }
+            }
+        }
+        self.audio_files = rows;
+    }
+
     /// The summary as JSON without the per-file rows.
     pub fn summary_json(&self) -> serde_json::Value {
         let mut v = serde_json::to_value(self).unwrap_or_default();
@@ -452,6 +528,7 @@ impl BuildStats {
             o.remove("files");
             o.remove("model_files");
             o.remove("glb_files");
+            o.remove("audio_files");
             let ms = |ns: u64| (ns as f64 / 1e6 * 10.0).round() / 10.0;
             let st = &self.stages;
             o.insert(
@@ -469,6 +546,7 @@ impl BuildStats {
                     "zstd": ms(st.zstd_ns),
                     "brotli": ms(st.brotli_ns),
                     "hash_write": ms(st.hash_write_ns),
+                    "audio": ms(st.audio_ns),
                     "total": ms(st.total_ns()),
                 }),
             );

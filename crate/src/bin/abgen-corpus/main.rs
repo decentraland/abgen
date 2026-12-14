@@ -116,11 +116,13 @@ fn usage_text() -> &'static str {
               worlds-content-server;\n               \
               fetches scene entities + content into the store, then converts)\n  \
          abgen-corpus (--world <name>[,...] | --entity-ids <ids.txt> | --pointer <p>) <out-dir> \\\n               \
-             --bevy-variants [--bevy-[no-]glb-variants] [--bevy-no-models] [--bevy-precompress br|none]\n               \
-             [--bevy-zstd-level 1..19] [--worlds-url <url>] [--fetch-missing] [--content-dir <dir>] [-j JOBS]\n               \
+             --bevy-variants [--bevy-[no-]glb-variants] [--bevy-no-models] [--bevy-[no-]audio]\n               \
+             [--bevy-precompress br|none] [--bevy-zstd-level 1..19] [--worlds-url <url>] [--fetch-missing] [--content-dir <dir>] [-j JOBS]\n               \
              (PROTOTYPE: builds only the Bevy variants lane - KTX2/GLB variants named by\n               \
               source CID and generation plus one manifest per entity - into <out-dir>/bevy/,\n               \
-              the layout `abgen` serves at /bevy/manifest/<entity>.json and /bevy/<prefix>/<name>)\n  \
+              the layout `abgen` serves at /bevy/manifest/<entity>.json and /bevy/<prefix>/<name>;\n               \
+              --bevy-audio adds mono Ogg Vorbis variants of .mp3/.ogg/.wav/.flac clips, off\n               \
+              by default, as is ABGEN_BEVY_AUDIO=1)\n  \
          abgen-corpus --live-mode <ab-cdn-reference-dir> <out-dir> \\\n               \
              [--platform windows|mac] [--per-vintage N] [--content-dir <dir>] [-j JOBS]\n\
          \n\
@@ -300,6 +302,7 @@ fn run() -> Result<()> {
     let mut bevy_variants = false;
     let mut bevy_glb_variants: Option<bool> = None;
     let mut bevy_no_models = false;
+    let mut bevy_audio: Option<bool> = None;
     let mut bevy_precompress_br: Option<bool> = None;
     let mut bevy_zstd_level: Option<i32> = None;
     let mut i = 0;
@@ -438,6 +441,14 @@ fn run() -> Result<()> {
             "--bevy-no-models" => {
                 bevy_no_models = true;
             }
+            // Audio variants are off by default; `--bevy-audio` overrides `ABGEN_BEVY_AUDIO=0`
+            // or unset, `--bevy-no-audio` overrides `ABGEN_BEVY_AUDIO=1`.
+            "--bevy-audio" => {
+                bevy_audio = Some(true);
+            }
+            "--bevy-no-audio" => {
+                bevy_audio = Some(false);
+            }
             "--bevy-precompress" => {
                 i += 1;
                 bevy_precompress_br = match argv.get(i).map(String::as_str) {
@@ -480,13 +491,14 @@ fn run() -> Result<()> {
     }
     if (bevy_glb_variants.is_some()
         || bevy_no_models
+        || bevy_audio.is_some()
         || bevy_precompress_br.is_some()
         || bevy_zstd_level.is_some())
         && !bevy_variants
     {
         eprintln!(
-            "error: --bevy-[no-]glb-variants, --bevy-no-models, --bevy-precompress and \
-             --bevy-zstd-level require --bevy-variants"
+            "error: --bevy-[no-]glb-variants, --bevy-no-models, --bevy-[no-]audio, \
+             --bevy-precompress and --bevy-zstd-level require --bevy-variants"
         );
         usage();
     }
@@ -677,6 +689,7 @@ fn run() -> Result<()> {
                 bevy_no_models,
                 bevy_precompress_br,
                 bevy_zstd_level,
+                bevy_audio,
             );
         }
         if cdn_layout {
@@ -781,6 +794,7 @@ fn run() -> Result<()> {
                 bevy_no_models,
                 bevy_precompress_br,
                 bevy_zstd_level,
+                bevy_audio,
             );
         }
         let m = manifest_from_ids(&ids, &cdir, &platform, cdn_layout, toggles)?;

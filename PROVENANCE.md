@@ -56,6 +56,14 @@ against the published digests. The test fixtures `crate/testdata/uastc_8.ktx2` a
 `uastc_6.ktx2` (8x8 and 6x6 UASTC gradients, `basisu -uastc -ktx2`) come from the same dcl-one
 change.
 
+The Bevy lane's audio variants (`crate/src/bevyvariants/audio.rs`, feature `bevy-variants`) use two
+crates.io dependencies, pinned to exact versions and not vendored in-tree (variant bytes are CIDs, so
+a version change is an `AUDIO_GEN` bump): **symphonia** 0.5.5 and its codec crates (pure-Rust
+MP3/Ogg Vorbis/WAV/PCM/FLAC decoder, MPL-2.0) and **vorbis_rs** 0.5.6 (Ogg Vorbis encoder, BSD-3-Clause)
+with its `aotuv_lancer_vorbis_sys` 0.1.6 and `ogg_next_sys` 0.1.5 crates, which build the libvorbis
+(aoTuV and Lancer patchsets) and libogg C sources they carry (BSD-3-Clause, Xiph.Org and aoTuV
+copyright notices). Licences are as declared in each published crate's `Cargo.toml` and `COPYING`.
+
 ## Content hashing
 
 `crate/src/content_hash.rs` recomputes the CID of fetched content (UnixFS CIDv0, raw-leaf and
