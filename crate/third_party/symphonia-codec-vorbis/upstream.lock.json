@@ -11,10 +11,10 @@
     "path": null,
     "note": "The published crate carries no licence file. Every source file names the Mozilla Public License 2.0 and https://mozilla.org/MPL/2.0/ in its header, and the changed files carry a notice of modification below it."
   },
-  "normalization": "Exact bytes of the published crates.io package (the .crate whose SHA256 is crate_sha256, as abgen's Cargo.lock recorded it before this copy replaced it), with the listed patch applied. Repository .gitattributes disables newline conversion for this subtree. SHA256 manifests are UTF-8 with LF lines and lexicographically sorted package-relative paths. No Cargo cache marker is imported. rustfmt.toml, verify.py and patches/ are abgen's additions; rustfmt.toml turns formatting off for this subtree.",
+  "normalization": "Exact bytes of the published crates.io package (the .crate whose SHA256 is crate_sha256, as abgen's Cargo.lock recorded it before this copy replaced it), with the listed patches applied. Repository .gitattributes disables newline conversion for this subtree. SHA256 manifests are UTF-8 with LF lines and lexicographically sorted package-relative paths. No Cargo cache marker is imported. rustfmt.toml, verify.py and patches/ are abgen's additions; rustfmt.toml turns formatting off for this subtree.",
   "manifests": {
     "upstream-files.sha256": "8cc50b1e174397f1c317d9b40ff5290adb040c4bc0b53be3cc69525eaa754149",
-    "checksums.sha256": "06096d1a9b51edd9f6b6ed2da3c1ce43b62dc28267186e443c01925de27ee9cb"
+    "checksums.sha256": "b2affa3ce6ea63a190b17328d8763cb7be2f1c9bf628ca4c925484726a9483eb"
   },
   "patches": [
     {
@@ -23,6 +23,13 @@
       "changes": [
         "Bound the codebooks of one setup header before allocating for them: at most 2^22 entries and 2^24 unpacked lookup values over all codebooks; a header over either limit is a decode error",
         "Notice of modification below the licence header of each changed file"
+      ]
+    },
+    {
+      "path": "patches/0002-allow-explicit-counter-loop.patch",
+      "sha256": "0775018478637641e523e48625582712aeddd75545c8d578bddcbdcc4431000e",
+      "changes": [
+        "Allow clippy::explicit_counter_loop beside the lints upstream already allows crate-wide: abgen's clippy run covers this copy and is newer than upstream's; no code change"
       ]
     }
   ],

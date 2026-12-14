@@ -623,9 +623,9 @@ mod tests {
             used: 0,
         };
         entries.put(0, 8);
-        entries.put(0x56_4342, 24);
+        entries.put(0x0056_4342, 24);
         entries.put(1, 16);
-        entries.put(0xff_ffff, 24);
+        entries.put(0x00ff_ffff, 24);
         assert_eq!(
             vorbis_setup_error(&entries),
             Some("vorbis: codebooks exceed the entry limit")
@@ -638,7 +638,7 @@ mod tests {
             used: 0,
         };
         values.put(0, 8);
-        values.put(0x56_4342, 24);
+        values.put(0x0056_4342, 24);
         values.put(31, 16);
         values.put(1 << 20, 24);
         // Length ordered, first length 20, and all 2^20 entries have it (a 21-bit count).

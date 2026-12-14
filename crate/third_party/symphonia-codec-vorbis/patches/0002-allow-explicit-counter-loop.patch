@@ -1,0 +1,12 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -18,6 +18,9 @@
+ #![allow(clippy::manual_range_contains)]
+ // Disable to better express the specification.
+ #![allow(clippy::collapsible_else_if)]
++// abgen lints this copy with a newer clippy than upstream's: the multiplicand offset of a
++// type 2 lookup table is kept as the specification's running counter.
++#![allow(clippy::explicit_counter_loop)]
+ 
+ use symphonia_core::audio::{AsAudioBufferRef, AudioBuffer, AudioBufferRef};
+ use symphonia_core::audio::{Signal, SignalSpec};
