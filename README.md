@@ -485,9 +485,11 @@ release, never on the machine or thread count; a new libzstd release is a `TEX_G
   through `vorbis_rs`; VBR quality 0.3, fixed stream serial 0, so the bytes depend on the clip
   alone). The variant is named by the source CID, has no `.br` sidecar and is listed with
   `kind` `audio`. No variant, with a final record: `already-mono` (one channel already),
-  `undecodable` (the decoder rejects the file at any point, or it has no frames; a variant is
-  never a truncated clip), `too-long` (over 600 seconds, which bounds the decode memory:
-  8 bytes a frame for stereo `f32`) and `error` (the encoder refuses the clip or fails on it).
+  `undecodable` (the decoder rejects the file, or it has no frames; a single malformed packet
+  is skipped, as a player skips it), `unsupported` (the header declares a sample rate above
+  192 kHz or more than 8 channels), `too-long` (over 600 seconds at the declared rate, or over
+  28,800,000 frames whatever the rate, which bounds the decode memory: 4 bytes a frame of mono
+  `f32`) and `error` (the encoder refuses the clip or fails on it).
   A fetch failure (`missing`) is not final: no record, and the entity's manifest is not written
   until a later build gets the clip. It is off by default because a lane in `lanes` makes every stored manifest not
   current, so the lane stays opt-in until an operator schedules the rebuild.

@@ -33,8 +33,9 @@
 //! - Audio ([`audio`], the `a` class, off by default: `ABGEN_BEVY_AUDIO=1` or
 //!   `abgen-corpus --bevy-audio` turns it on): an `.mp3`, `.ogg`, `.wav` or `.flac` clip decoded,
 //!   every frame averaged across its channels to one, at the source sample rate, and encoded as
-//!   Ogg Vorbis (`ogg-mono`). A clip that is already mono, does not decode or is longer than
-//!   `audio::AUDIO_MAX_SECONDS` gets no variant.
+//!   Ogg Vorbis (`ogg-mono`). A clip that is already mono, does not decode, declares a sample rate
+//!   above `audio::AUDIO_MAX_RATE` or more than `audio::AUDIO_MAX_CHANNELS` channels, or is
+//!   longer than `audio::AUDIO_MAX_SECONDS` or `audio::AUDIO_MAX_FRAMES` gets no variant.
 //! - Nothing else gets a variant (scene code, video, source maps, unknown files).
 //! - Outside the per-entity manifest: the Bevy copy of each scene's far LOD GLB ([`farlod`]),
 //!   written by the LOD lane beside the plain GLB under `LOD/lods-bevy/lods/`, with mips and

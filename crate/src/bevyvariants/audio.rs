@@ -5,8 +5,9 @@
 //! second channel of a stereo clip is download and decode work it never uses.
 //!
 //! Inputs are `.mp3`, `.ogg`, `.wav` and `.flac` content files. A clip that is already mono,
-//! does not decode, or is longer than [`AUDIO_MAX_SECONDS`] gets no variant
-//! ([`NoAudioVariant`]). Decoding is symphonia (pure Rust), encoding is libvorbis through
+//! does not decode, declares a sample rate above [`AUDIO_MAX_RATE`] or more than
+//! [`AUDIO_MAX_CHANNELS`] channels, or is longer than [`AUDIO_MAX_SECONDS`] or
+//! [`AUDIO_MAX_FRAMES`] gets no variant ([`NoAudioVariant`]). Decoding is symphonia (pure Rust), encoding is libvorbis through
 //! `vorbis_rs`; both are pinned exactly, because the variant bytes are CIDs.
 //!
 //! `ABGEN_BEVY_AUDIO=1` turns audio variants on (off by default).
@@ -16,7 +17,7 @@ use std::num::{NonZeroU32, NonZeroU8};
 
 use symphonia::core::audio::AudioBuffer;
 use symphonia::core::codecs::DecoderOptions;
-use symphonia::core::errors::Error as DecodeError;
+use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
@@ -25,9 +26,18 @@ use vorbis_rs::{VorbisBitrateManagementStrategy, VorbisEncoderBuilder};
 
 /// The manifest `format` of the lane's audio variants.
 pub const AUDIO_FORMAT: &str = "ogg-mono";
-/// Longest clip that gets a variant, in seconds. Bounds the decode memory: a stereo clip is
-/// 8 bytes a frame as decoded `f32`.
+/// Longest clip that gets a variant, in seconds at the rate the clip declares.
 pub const AUDIO_MAX_SECONDS: u64 = 600;
+/// Most frames a clip may decode to, whatever rate it declares ([`AUDIO_MAX_SECONDS`] at
+/// 48 kHz). The rate comes from the file's header, so the seconds limit alone bounds nothing;
+/// this one bounds the decode memory: the mono `f32` buffer is the only decoded audio kept, 4
+/// bytes a frame (115 MB at the limit, up to twice that as capacity while it grows).
+pub const AUDIO_MAX_FRAMES: u64 = 48_000 * AUDIO_MAX_SECONDS;
+/// Highest source sample rate that gets a variant, in Hz. The variant keeps the source rate
+/// and libvorbis refuses rates above 200 kHz, so a clip above this is refused before decoding.
+pub const AUDIO_MAX_RATE: u32 = 192_000;
+/// Most source channels that get a variant.
+pub const AUDIO_MAX_CHANNELS: usize = 8;
 /// Vorbis VBR target quality of the variant.
 pub const AUDIO_QUALITY: f32 = 0.3;
 /// Ogg stream serial of the variant. Fixed: the encoder's default is a random serial, which
@@ -46,7 +56,9 @@ pub enum NoAudioVariant {
     AlreadyMono,
     /// The decoder rejects the file, or it has no audio frames.
     Undecodable,
-    /// More than [`AUDIO_MAX_SECONDS`] of audio.
+    /// A sample rate above [`AUDIO_MAX_RATE`] or more than [`AUDIO_MAX_CHANNELS`] channels.
+    Unsupported,
+    /// More than [`AUDIO_MAX_SECONDS`] of audio, or more than [`AUDIO_MAX_FRAMES`] frames.
     TooLong,
     /// The encoder refused the clip or failed on it.
     Error,
@@ -60,23 +72,46 @@ struct Decoded {
     mono: Vec<f32>,
 }
 
+/// The length limits of a decode.
+#[derive(Clone, Copy)]
+struct Limits {
+    seconds: u64,
+    frames: u64,
+}
+
+impl Limits {
+    const DEFAULT: Limits = Limits {
+        seconds: AUDIO_MAX_SECONDS,
+        frames: AUDIO_MAX_FRAMES,
+    };
+
+    /// Most frames a clip at `rate` may have.
+    fn max_frames(self, rate: u32) -> u64 {
+        (u64::from(rate) * self.seconds).min(self.frames)
+    }
+}
+
 /// The source clip as one Ogg Vorbis channel at its own sample rate.
 pub fn mono_ogg(bytes: &[u8]) -> Result<Vec<u8>, NoAudioVariant> {
-    let d = decode(bytes, true, AUDIO_MAX_SECONDS)?;
+    let d = decode(bytes, true, Limits::DEFAULT)?;
     encode(&d.mono, d.sample_rate)
 }
 
 /// Source channel count, sample rate and frame count of a clip (for checks and tests).
 pub fn decode_info(bytes: &[u8]) -> Result<(usize, u32, usize), NoAudioVariant> {
-    let d = decode(bytes, false, AUDIO_MAX_SECONDS)?;
+    let d = decode(bytes, false, Limits::DEFAULT)?;
     Ok((d.channels, d.sample_rate, d.mono.len()))
 }
 
-/// Decode every frame of the default track, averaging each frame's channels. Any decode error
-/// other than the end of the stream is [`NoAudioVariant::Undecodable`]: a variant is never a
-/// truncated clip. `reject_mono` stops at the first buffer of a one-channel clip.
-fn decode(bytes: &[u8], reject_mono: bool, max_seconds: u64) -> Result<Decoded, NoAudioVariant> {
-    use NoAudioVariant::{AlreadyMono, TooLong, Undecodable};
+/// Decode every frame of the default track, averaging each frame's channels. A packet the
+/// decoder reports as malformed is skipped, as a player skips it (an MP3 cut out of a longer
+/// one starts with such frames); any other error than the end of the stream is
+/// [`NoAudioVariant::Undecodable`]. The rate, channel count and length the header declares
+/// are checked before anything is decoded, and again on what the decoder returns.
+/// `reject_mono` stops at the first buffer of a one-channel clip.
+fn decode(bytes: &[u8], reject_mono: bool, limits: Limits) -> Result<Decoded, NoAudioVariant> {
+    use NoAudioVariant::{AlreadyMono, TooLong, Undecodable, Unsupported};
+    // An owned copy: the stream's source is a `'static` trait object.
     let mss = MediaSourceStream::new(
         Box::new(Cursor::new(bytes.to_vec())),
         MediaSourceStreamOptions::default(),
@@ -97,6 +132,20 @@ fn decode(bytes: &[u8], reject_mono: bool, max_seconds: u64) -> Result<Decoded, 
     if reject_mono && params.channels.is_some_and(|c| c.count() == 1) {
         return Err(AlreadyMono);
     }
+    if params.sample_rate.is_some_and(|r| r > AUDIO_MAX_RATE)
+        || params
+            .channels
+            .is_some_and(|c| c.count() > AUDIO_MAX_CHANNELS)
+    {
+        return Err(Unsupported);
+    }
+    if params
+        .n_frames
+        .zip(params.sample_rate)
+        .is_some_and(|(n, rate)| n > limits.max_frames(rate))
+    {
+        return Err(TooLong);
+    }
     let mut decoder = symphonia::default::get_codecs()
         .make(&params, &DecoderOptions::default())
         .map_err(|_| Undecodable)?;
@@ -107,17 +156,24 @@ fn decode(bytes: &[u8], reject_mono: bool, max_seconds: u64) -> Result<Decoded, 
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
-            Err(DecodeError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(_) => return Err(Undecodable),
         };
         if packet.track_id() != track_id {
             continue;
         }
-        let decoded = decoder.decode(&packet).map_err(|_| Undecodable)?;
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymError::DecodeError(_)) => continue,
+            Err(_) => return Err(Undecodable),
+        };
         let spec = *decoded.spec();
         let channels = spec.channels.count();
         if channels == 0 || spec.rate == 0 {
             return Err(Undecodable);
+        }
+        if spec.rate > AUDIO_MAX_RATE || channels > AUDIO_MAX_CHANNELS {
+            return Err(Unsupported);
         }
         match first {
             None => {
@@ -134,12 +190,13 @@ fn decode(bytes: &[u8], reject_mono: bool, max_seconds: u64) -> Result<Decoded, 
         if frames == 0 {
             continue;
         }
-        if (mono.len() + frames) as u64 > u64::from(spec.rate) * max_seconds {
+        if (mono.len() + frames) as u64 > limits.max_frames(spec.rate) {
             return Err(TooLong);
         }
         if scratch
             .as_ref()
-            .is_none_or(|b| b.capacity() < decoded.capacity() || *b.spec() != spec)
+            // The same capacity exactly: the conversion lays the planes out by the source's.
+            .is_none_or(|b| b.capacity() != decoded.capacity() || *b.spec() != spec)
         {
             scratch = Some(decoded.make_equivalent::<f32>());
         }
@@ -248,7 +305,7 @@ mod tests {
     #[test]
     fn the_mean_of_the_channels_is_kept() {
         let wav = sine_wav(2, 22_050, 0.25);
-        let d = decode(&wav, true, AUDIO_MAX_SECONDS).unwrap();
+        let d = decode(&wav, true, Limits::DEFAULT).unwrap();
         assert_eq!((d.channels, d.sample_rate, d.mono.len()), (2, 22_050, 5512));
         // The two channels are equal, so their mean is the sample itself (16-bit to f32).
         let want = (((100.0f32 / 22_050.0) * 440.0 * std::f32::consts::TAU).sin() * 0.5 * 32767.0)
@@ -271,13 +328,110 @@ mod tests {
         assert_eq!(mono_ogg(&[]), Err(NoAudioVariant::Undecodable));
         // Over the length limit (here 0 seconds): no variant, not a truncated one.
         let wav = sine_wav(2, 8_000, 0.5);
-        assert_eq!(decode(&wav, true, 0).err(), Some(NoAudioVariant::TooLong));
+        let seconds = Limits {
+            seconds: 0,
+            ..Limits::DEFAULT
+        };
+        assert_eq!(
+            decode(&wav, true, seconds).err(),
+            Some(NoAudioVariant::TooLong)
+        );
+    }
+
+    #[test]
+    fn the_declared_rate_does_not_lift_the_length_limit() {
+        // The frame limit holds whatever rate the header declares: 4,000 frames against 1,000.
+        let frames = Limits {
+            frames: 1_000,
+            ..Limits::DEFAULT
+        };
+        assert_eq!(frames.max_frames(8_000), 1_000);
+        assert_eq!(frames.max_frames(1), 600);
+        assert_eq!(
+            Limits::DEFAULT.max_frames(u32::MAX),
+            AUDIO_MAX_FRAMES,
+            "a declared rate cannot raise the limit"
+        );
+        assert_eq!(
+            decode(&sine_wav(2, 8_000, 0.5), true, frames).err(),
+            Some(NoAudioVariant::TooLong)
+        );
+        // A rate above the limit is refused from the header, before anything is decoded.
+        assert_eq!(
+            mono_ogg(&sine_wav(2, AUDIO_MAX_RATE + 1, 0.01)),
+            Err(NoAudioVariant::Unsupported)
+        );
+        assert_eq!(
+            mono_ogg(&sine_wav(2, 400_000, 0.01)),
+            Err(NoAudioVariant::Unsupported)
+        );
+        assert!(mono_ogg(&sine_wav(2, AUDIO_MAX_RATE, 0.01)).is_ok());
+    }
+
+    const STEREO_FLAC: &[u8] = include_bytes!("../../testdata/audio/stereo.flac");
+    const STEREO_MP3: &[u8] = include_bytes!("../../testdata/audio/stereo.mp3");
+    const STEREO_OGG: &[u8] = include_bytes!("../../testdata/audio/stereo.ogg");
+    /// Frames of the clip the fixtures were encoded from: 0.25 s at 22,050 Hz, 440 Hz on the
+    /// left and 880 Hz on the right, each at an eighth of full scale.
+    const FIXTURE_FRAMES: usize = 5513;
+
+    #[test]
+    fn flac_mp3_and_ogg_clips_become_one_channel() {
+        for (name, clip) in [
+            ("flac", STEREO_FLAC),
+            ("mp3", STEREO_MP3),
+            ("ogg", STEREO_OGG),
+        ] {
+            let (channels, rate, frames) = decode_info(clip).unwrap();
+            assert_eq!((channels, rate), (2, 22_050), "{name}");
+            // The lossy codecs pad the clip to whole codec frames.
+            assert!(
+                (FIXTURE_FRAMES..FIXTURE_FRAMES + 4096).contains(&frames),
+                "{name}: {frames} frames"
+            );
+            let ogg = mono_ogg(clip).unwrap();
+            assert_eq!(&ogg[..4], b"OggS", "{name}");
+            let (channels, rate, out_frames) = decode_info(&ogg).unwrap();
+            assert_eq!((channels, rate), (1, 22_050), "{name}");
+            assert!(
+                (out_frames as f64 - frames as f64).abs() <= frames as f64 * 0.05,
+                "{name}: {out_frames} frames from {frames}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_different_channels_are_averaged() {
+        let d = decode(STEREO_FLAC, true, Limits::DEFAULT).unwrap();
+        assert_eq!(
+            (d.channels, d.sample_rate, d.mono.len()),
+            (2, 22_050, FIXTURE_FRAMES)
+        );
+        for i in [100usize, 1000, 5000] {
+            let t = i as f32 / 22_050.0;
+            let tau = std::f32::consts::TAU;
+            let want = 0.125 * ((tau * 440.0 * t).sin() + (tau * 880.0 * t).sin()) / 2.0;
+            assert!(
+                (d.mono[i] - want).abs() < 1e-3,
+                "frame {i}: {} vs {want}",
+                d.mono[i]
+            );
+        }
+    }
+
+    #[test]
+    fn a_clip_cut_short_still_gets_a_variant() {
+        let cut = &STEREO_MP3[..STEREO_MP3.len() - 50];
+        let ogg = mono_ogg(cut).unwrap();
+        let (channels, rate, frames) = decode_info(&ogg).unwrap();
+        assert_eq!((channels, rate), (1, 22_050));
+        assert!(frames > FIXTURE_FRAMES / 2, "{frames} frames");
     }
 
     #[test]
     fn only_a_missing_file_is_retried() {
         use NoAudioVariant::*;
-        for r in [AlreadyMono, Undecodable, TooLong, Error] {
+        for r in [AlreadyMono, Undecodable, Unsupported, TooLong, Error] {
             assert!(audio_reason_is_final(r));
         }
         assert!(!audio_reason_is_final(Missing));
@@ -288,6 +442,10 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<NoAudioVariant>(serde_json::json!("too-long")).unwrap(),
             TooLong
+        );
+        assert_eq!(
+            serde_json::to_value(Unsupported).unwrap(),
+            serde_json::json!("unsupported")
         );
     }
 }
