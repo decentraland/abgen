@@ -64,6 +64,19 @@ with its `aotuv_lancer_vorbis_sys` 0.1.6 and `ogg_next_sys` 0.1.5 crates, which 
 (aoTuV and Lancer patchsets) and libogg C sources they carry (BSD-3-Clause, Xiph.Org and aoTuV
 copyright notices). Licences are as declared in each published crate's `Cargo.toml` and `COPYING`.
 
+One of symphonia's codec crates is vendored the way basisu is: `crate/third_party/symphonia-codec-vorbis/`
+holds **symphonia-codec-vorbis** 0.5.5 (MPL-2.0) byte-for-byte as published (crate sha256 and
+upstream revision in its `upstream.lock.json`, every imported file's digest in
+`upstream-files.sha256`), with one patch applied: the codebooks of a Vorbis setup header are bounded
+in total entries (2^22) and total lookup values (2^24) before anything is allocated for them, since
+both counts are header fields of a few bytes. The changed files carry a notice of modification below
+their licence header; the published crate has no licence file of its own. symphonia's `vorbis`
+feature is off, so this copy is the only Vorbis decoder in the build, and
+`bevyvariants::audio::codecs` registers it. `checksums.sha256` pins every shipped file, and
+`python3 crate/third_party/symphonia-codec-vorbis/verify.py` checks them and replays the patch
+offline against the published digests. A `rustfmt.toml` in the directory keeps `cargo fmt` from
+rewriting the pinned bytes.
+
 ## Content hashing
 
 `crate/src/content_hash.rs` recomputes the CID of fetched content (UnixFS CIDv0, raw-leaf and

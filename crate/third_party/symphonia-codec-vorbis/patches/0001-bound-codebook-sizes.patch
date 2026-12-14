@@ -1,0 +1,105 @@
+--- a/src/codebook.rs
++++ b/src/codebook.rs
+@@ -4,6 +4,9 @@
+ // This Source Code Form is subject to the terms of the Mozilla Public
+ // License, v. 2.0. If a copy of the MPL was not distributed with this
+ // file, You can obtain one at https://mozilla.org/MPL/2.0/.
++//
++// Modified for abgen (see patches/ in this directory): the codebooks of a setup header are
++// bounded in total entries and total lookup values before anything is allocated for them.
+ 
+ use symphonia_core::errors::{decode_error, Result};
+ use symphonia_core::io::{
+@@ -218,10 +221,51 @@
+     codebook: Codebook<Entry32x32>,
+     dimensions: u16,
+     vq_vec: Option<Vec<f32>>,
++}
++
++/// What the codebooks of one setup header may add up to. Both counts come from header fields
++/// that cost a few bytes however large they are (24 bits of entries, 16 bits of dimensions,
++/// run-length coded codeword lengths), and every entry and lookup value is allocated for, so
++/// they are checked before any allocation.
++pub struct CodebookBudget {
++    entries: u64,
++    lookup_values: u64,
++}
++
++impl CodebookBudget {
++    /// Most codebook entries in one setup header, over all its codebooks.
++    pub const MAX_ENTRIES: u64 = 1 << 22;
++    /// Most unpacked lookup values (entries times dimensions) in one setup header, over all
++    /// its codebooks. libvorbis bounds each codebook to fewer than 2^24.
++    pub const MAX_LOOKUP_VALUES: u64 = 1 << 24;
++
++    pub fn new() -> Self {
++        CodebookBudget { entries: 0, lookup_values: 0 }
++    }
++
++    fn take_entries(&mut self, entries: u32) -> Result<()> {
++        self.entries += u64::from(entries);
++
++        if self.entries > Self::MAX_ENTRIES {
++            return decode_error("vorbis: codebooks exceed the entry limit");
++        }
++
++        Ok(())
++    }
++
++    fn take_lookup_values(&mut self, entries: u32, dimensions: u16) -> Result<()> {
++        self.lookup_values += u64::from(entries) * u64::from(dimensions);
++
++        if self.lookup_values > Self::MAX_LOOKUP_VALUES {
++            return decode_error("vorbis: codebooks exceed the lookup value limit");
++        }
++
++        Ok(())
++    }
+ }
+ 
+ impl VorbisCodebook {
+-    pub fn read<B: ReadBitsRtl>(bs: &mut B) -> Result<Self> {
++    pub fn read<B: ReadBitsRtl>(bs: &mut B, budget: &mut CodebookBudget) -> Result<Self> {
+         // Verify codebook synchronization word.
+         let sync = bs.read_bits_leq32(24)?;
+ 
+@@ -233,6 +277,8 @@
+         let codebook_dimensions = bs.read_bits_leq32(16)? as u16;
+         let codebook_entries = bs.read_bits_leq32(24)?;
+ 
++        budget.take_entries(codebook_entries)?;
++
+         // Ordered flag.
+         let is_length_ordered = bs.read_bool()?;
+ 
+@@ -303,6 +349,8 @@
+         let vq_vec = match lookup_type & 0xf {
+             0 => None,
+             1 | 2 => {
++                budget.take_lookup_values(codebook_entries, codebook_dimensions)?;
++
+                 let min_value = float32_unpack(bs.read_bits_leq32(32)?);
+                 let delta_value = float32_unpack(bs.read_bits_leq32(32)?);
+                 let value_bits = bs.read_bits_leq32(4)? + 1;
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -4,6 +4,9 @@
+ // This Source Code Form is subject to the terms of the Mozilla Public
+ // License, v. 2.0. If a copy of the MPL was not distributed with this
+ // file, You can obtain one at https://mozilla.org/MPL/2.0/.
++//
++// Modified for abgen (see patches/ in this directory): the codebooks of a setup header are
++// bounded in total entries and total lookup values before anything is allocated for them.
+ 
+ #![warn(rust_2018_idioms)]
+ #![forbid(unsafe_code)]
+@@ -514,7 +517,8 @@
+ 
+ fn read_codebooks(bs: &mut BitReaderRtl<'_>) -> Result<Vec<VorbisCodebook>> {
+     let count = bs.read_bits_leq32(8)? + 1;
+-    (0..count).map(|_| VorbisCodebook::read(bs)).collect()
++    let mut budget = codebook::CodebookBudget::new();
++    (0..count).map(|_| VorbisCodebook::read(bs, &mut budget)).collect()
+ }
+ 
+ fn read_time_domain_transforms(bs: &mut BitReaderRtl<'_>) -> Result<()> {

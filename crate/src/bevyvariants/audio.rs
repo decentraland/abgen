@@ -10,13 +10,21 @@
 //! [`AUDIO_MAX_FRAMES`] gets no variant ([`NoAudioVariant`]). Decoding is symphonia (pure Rust), encoding is libvorbis through
 //! `vorbis_rs`; both are pinned exactly, because the variant bytes are CIDs.
 //!
+//! A clip is untrusted input. What it can make the decoder allocate is bounded: the decoded
+//! audio by [`AUDIO_MAX_FRAMES`], and a Vorbis setup header's codebooks by the vendored
+//! `symphonia-codec-vorbis` (`crate/third_party`, the published crate with that bound added),
+//! which is why the decoders are registered here (`codecs`) and not taken from symphonia's
+//! default registry. Every sample handed to the C encoder is finite and within
+//! [`AUDIO_MAX_SAMPLE`].
+//!
 //! `ABGEN_BEVY_AUDIO=1` turns audio variants on (off by default).
 
 use std::io::Cursor;
 use std::num::{NonZeroU32, NonZeroU8};
+use std::sync::OnceLock;
 
 use symphonia::core::audio::AudioBuffer;
-use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::codecs::{CodecRegistry, DecoderOptions};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
@@ -38,6 +46,16 @@ pub const AUDIO_MAX_FRAMES: u64 = 48_000 * AUDIO_MAX_SECONDS;
 pub const AUDIO_MAX_RATE: u32 = 192_000;
 /// Most source channels that get a variant.
 pub const AUDIO_MAX_CHANNELS: usize = 8;
+/// Largest magnitude of a sample handed to the encoder (full scale is 1.0). A decoder can
+/// return anything a float holds (a float WAV stores its samples as they are), and the
+/// encoder is C code: a sample beyond this is clamped, and one that is not finite is silence.
+/// Four times full scale leaves the overshoot of an ordinary lossy clip untouched.
+pub const AUDIO_MAX_SAMPLE: f32 = 4.0;
+/// Malformed packets a clip may have skipped and still get a variant, when that is more than
+/// one packet in [`AUDIO_SKIPPED_SHARE`].
+pub const AUDIO_MAX_SKIPPED: u64 = 8;
+/// A clip may also have one malformed packet skipped for every this many packets.
+pub const AUDIO_SKIPPED_SHARE: u64 = 100;
 /// Vorbis VBR target quality of the variant.
 pub const AUDIO_QUALITY: f32 = 0.3;
 /// Ogg stream serial of the variant. Fixed: the encoder's default is a random serial, which
@@ -54,7 +72,8 @@ pub enum NoAudioVariant {
     Missing,
     /// The clip has one channel already: nothing to gain.
     AlreadyMono,
-    /// The decoder rejects the file, or it has no audio frames.
+    /// The decoder rejects the file, it has no audio frames, or too many of its packets are
+    /// malformed.
     Undecodable,
     /// A sample rate above [`AUDIO_MAX_RATE`] or more than [`AUDIO_MAX_CHANNELS`] channels.
     Unsupported,
@@ -91,6 +110,37 @@ impl Limits {
     }
 }
 
+/// The decoders a clip may use: MP3, FLAC and PCM from symphonia, and Vorbis from the vendored
+/// `symphonia-codec-vorbis`, which bounds what a setup header's codebooks may allocate.
+/// symphonia's own `vorbis` feature is off, so the published Vorbis decoder is not in the build.
+fn codecs() -> &'static CodecRegistry {
+    static CODECS: OnceLock<CodecRegistry> = OnceLock::new();
+    CODECS.get_or_init(|| {
+        let mut r = CodecRegistry::new();
+        r.register_all::<symphonia::default::codecs::MpaDecoder>();
+        r.register_all::<symphonia::default::codecs::FlacDecoder>();
+        r.register_all::<symphonia::default::codecs::PcmDecoder>();
+        r.register_all::<symphonia_codec_vorbis::VorbisDecoder>();
+        r
+    })
+}
+
+/// A sample as the encoder gets it: silence when it is not finite, otherwise within
+/// [`AUDIO_MAX_SAMPLE`].
+fn bounded_sample(x: f32) -> f32 {
+    if x.is_finite() {
+        x.clamp(-AUDIO_MAX_SAMPLE, AUDIO_MAX_SAMPLE)
+    } else {
+        0.0
+    }
+}
+
+/// Whether `skipped` malformed packets out of `packets` are more than a clip may lose: more
+/// than [`AUDIO_MAX_SKIPPED`] and more than one in [`AUDIO_SKIPPED_SHARE`].
+fn too_many_skipped(skipped: u64, packets: u64) -> bool {
+    skipped > AUDIO_MAX_SKIPPED.max(packets / AUDIO_SKIPPED_SHARE)
+}
+
 /// The source clip as one Ogg Vorbis channel at its own sample rate.
 pub fn mono_ogg(bytes: &[u8]) -> Result<Vec<u8>, NoAudioVariant> {
     let d = decode(bytes, true, Limits::DEFAULT)?;
@@ -105,8 +155,8 @@ pub fn decode_info(bytes: &[u8]) -> Result<(usize, u32, usize), NoAudioVariant> 
 
 /// Decode every frame of the default track, averaging each frame's channels. A packet the
 /// decoder reports as malformed is skipped, as a player skips it (an MP3 cut out of a longer
-/// one starts with such frames); any other error than the end of the stream is
-/// [`NoAudioVariant::Undecodable`]. The rate, channel count and length the header declares
+/// one starts with such frames), up to [`too_many_skipped`]; past that, and on any other
+/// error than the end of the stream, the clip is [`NoAudioVariant::Undecodable`]. The rate, channel count and length the header declares
 /// are checked before anything is decoded, and again on what the decoder returns.
 /// `reject_mono` stops at the first buffer of a one-channel clip.
 fn decode(bytes: &[u8], reject_mono: bool, limits: Limits) -> Result<Decoded, NoAudioVariant> {
@@ -146,13 +196,14 @@ fn decode(bytes: &[u8], reject_mono: bool, limits: Limits) -> Result<Decoded, No
     {
         return Err(TooLong);
     }
-    let mut decoder = symphonia::default::get_codecs()
+    let mut decoder = codecs()
         .make(&params, &DecoderOptions::default())
         .map_err(|_| Undecodable)?;
 
     let mut first: Option<(usize, u32)> = None;
     let mut mono: Vec<f32> = Vec::new();
     let mut scratch: Option<AudioBuffer<f32>> = None;
+    let (mut packets, mut skipped) = (0u64, 0u64);
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -162,9 +213,13 @@ fn decode(bytes: &[u8], reject_mono: bool, limits: Limits) -> Result<Decoded, No
         if packet.track_id() != track_id {
             continue;
         }
+        packets += 1;
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
-            Err(SymError::DecodeError(_)) => continue,
+            Err(SymError::DecodeError(_)) => {
+                skipped += 1;
+                continue;
+            }
             Err(_) => return Err(Undecodable),
         };
         let spec = *decoded.spec();
@@ -211,8 +266,11 @@ fn decode(bytes: &[u8], reject_mono: bool, limits: Limits) -> Result<Decoded, No
             for p in planes {
                 sum += p[i];
             }
-            mono.push(sum / n);
+            mono.push(bounded_sample(sum / n));
         }
+    }
+    if too_many_skipped(skipped, packets) {
+        return Err(Undecodable);
     }
     match first {
         Some((channels, sample_rate)) if !mono.is_empty() => Ok(Decoded {
@@ -251,6 +309,30 @@ fn encode(mono: &[f32], sample_rate: u32) -> Result<Vec<u8>, NoAudioVariant> {
 /// refuses every time would then cost the entity its other variants.
 pub fn audio_reason_is_final(r: NoAudioVariant) -> bool {
     !matches!(r, NoAudioVariant::Missing)
+}
+
+/// A 32-bit float WAV of `samples` (interleaved, `channels` a frame), stored as they are (for
+/// tests).
+#[cfg(test)]
+pub(crate) fn float_wav(channels: u16, rate: u32, samples: &[f32]) -> Vec<u8> {
+    let data_len = (samples.len() * 4) as u32;
+    let mut w = Vec::with_capacity(44 + data_len as usize);
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data_len).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&3u16.to_le_bytes());
+    w.extend_from_slice(&channels.to_le_bytes());
+    w.extend_from_slice(&rate.to_le_bytes());
+    w.extend_from_slice(&(rate * u32::from(channels) * 4).to_le_bytes());
+    w.extend_from_slice(&(channels * 4).to_le_bytes());
+    w.extend_from_slice(&32u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        w.extend_from_slice(&s.to_le_bytes());
+    }
+    w
 }
 
 /// A 16-bit PCM WAV of a 440 Hz sine: `channels` interleaved channels, `seconds` long (for
@@ -426,6 +508,148 @@ mod tests {
         let (channels, rate, frames) = decode_info(&ogg).unwrap();
         assert_eq!((channels, rate), (1, 22_050));
         assert!(frames > FIXTURE_FRAMES / 2, "{frames} frames");
+    }
+
+    #[test]
+    fn samples_reach_the_encoder_finite_and_bounded() {
+        assert_eq!(bounded_sample(0.25), 0.25);
+        assert_eq!(bounded_sample(-1.5), -1.5);
+        assert_eq!(bounded_sample(1e30), AUDIO_MAX_SAMPLE);
+        assert_eq!(bounded_sample(f32::NEG_INFINITY), 0.0);
+        assert_eq!(bounded_sample(f32::NAN), 0.0);
+        // A float WAV stores its samples as they are: every kind of value, in both channels.
+        let odd = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            f32::MIN,
+            1e30,
+            -1e30,
+            f32::MIN_POSITIVE,
+        ];
+        let mut samples = Vec::new();
+        for i in 0..8_000usize {
+            let quiet = ((i as f32) * 0.05).sin() * 0.25;
+            let l = if i.is_multiple_of(7) {
+                odd[(i / 7) % odd.len()]
+            } else {
+                quiet
+            };
+            let r = if i.is_multiple_of(11) {
+                odd[(i / 11) % odd.len()]
+            } else {
+                quiet
+            };
+            samples.extend_from_slice(&[l, r]);
+        }
+        let wav = float_wav(2, 16_000, &samples);
+        let d = decode(&wav, true, Limits::DEFAULT).unwrap();
+        assert_eq!(
+            (d.channels, d.sample_rate, d.mono.len()),
+            (2, 16_000, 8_000)
+        );
+        assert!(d
+            .mono
+            .iter()
+            .all(|x| x.is_finite() && x.abs() <= AUDIO_MAX_SAMPLE));
+        // Frame 1 has no odd value in it: the mean of two equal samples is the sample.
+        assert!((d.mono[1] - (0.05f32).sin() * 0.25).abs() < 1e-6);
+        let ogg = mono_ogg(&wav).unwrap();
+        let (channels, rate, _) = decode_info(&ogg).unwrap();
+        assert_eq!((channels, rate), (1, 16_000));
+    }
+
+    #[test]
+    fn a_few_malformed_packets_are_skipped_and_many_are_not() {
+        assert!(!too_many_skipped(0, 0));
+        assert!(!too_many_skipped(AUDIO_MAX_SKIPPED, 10));
+        assert!(too_many_skipped(AUDIO_MAX_SKIPPED + 1, 10));
+        // A long clip may lose one packet in a hundred.
+        assert!(!too_many_skipped(100, 10_000));
+        assert!(too_many_skipped(101, 10_000));
+    }
+
+    /// Bits written least significant first, as a Vorbis header packs them.
+    struct Bits {
+        bytes: Vec<u8>,
+        used: u32,
+    }
+
+    impl Bits {
+        fn put(&mut self, value: u32, bits: u32) {
+            for i in 0..bits {
+                if self.used.is_multiple_of(8) {
+                    self.bytes.push(0);
+                }
+                if (value >> i) & 1 == 1 {
+                    *self.bytes.last_mut().unwrap() |= 1 << (self.used % 8);
+                }
+                self.used += 1;
+            }
+        }
+    }
+
+    /// The decoder's answer to a Vorbis stream whose setup header starts with `codebook`:
+    /// the identification header, then the setup header up to and including that data.
+    fn vorbis_setup_error(codebook: &Bits) -> Option<&'static str> {
+        use symphonia::core::codecs::{CodecParameters, CODEC_TYPE_VORBIS};
+        let mut extra = Vec::new();
+        extra.extend_from_slice(b"\x01vorbis");
+        extra.extend_from_slice(&0u32.to_le_bytes());
+        extra.push(2);
+        extra.extend_from_slice(&44_100u32.to_le_bytes());
+        extra.extend_from_slice(&[0u8; 12]);
+        // Block sizes 256 and 2048, then the framing bit.
+        extra.extend_from_slice(&[0xb8, 0x01]);
+        extra.extend_from_slice(b"\x05vorbis");
+        extra.extend_from_slice(&codebook.bytes);
+        let mut params = CodecParameters::new();
+        params
+            .for_codec(CODEC_TYPE_VORBIS)
+            .with_extra_data(extra.into_boxed_slice());
+        match codecs().make(&params, &DecoderOptions::default()) {
+            Err(SymError::DecodeError(msg)) => Some(msg),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_vorbis_setup_header_cannot_size_its_own_codebooks() {
+        // One codebook of 2^24 - 1 entries: refused when the entry count is read, before the
+        // codeword lengths (which this header does not have) or any allocation.
+        let mut entries = Bits {
+            bytes: Vec::new(),
+            used: 0,
+        };
+        entries.put(0, 8);
+        entries.put(0x56_4342, 24);
+        entries.put(1, 16);
+        entries.put(0xff_ffff, 24);
+        assert_eq!(
+            vorbis_setup_error(&entries),
+            Some("vorbis: codebooks exceed the entry limit")
+        );
+        // One codebook of 2^20 entries (within the entry limit) and 31 dimensions, all its
+        // codewords one length, with a lookup table: 32,505,856 values, refused when the
+        // lookup type is read, before the table is unpacked.
+        let mut values = Bits {
+            bytes: Vec::new(),
+            used: 0,
+        };
+        values.put(0, 8);
+        values.put(0x56_4342, 24);
+        values.put(31, 16);
+        values.put(1 << 20, 24);
+        // Length ordered, first length 20, and all 2^20 entries have it (a 21-bit count).
+        values.put(1, 1);
+        values.put(19, 5);
+        values.put(1 << 20, 21);
+        values.put(1, 4);
+        assert_eq!(
+            vorbis_setup_error(&values),
+            Some("vorbis: codebooks exceed the lookup value limit")
+        );
     }
 
     #[test]

@@ -43,6 +43,7 @@ dependencies = [
  "sha2 0.11.0",
  "sqlx",
  "symphonia",
+ "symphonia-codec-vorbis",
  "texpresso",
  "thiserror 2.0.20",
  "tokio",
@@ -3779,7 +3780,6 @@ dependencies = [
  "symphonia-bundle-flac",
  "symphonia-bundle-mp3",
  "symphonia-codec-pcm",
- "symphonia-codec-vorbis",
  "symphonia-core",
  "symphonia-format-ogg",
  "symphonia-format-riff",
@@ -3823,8 +3823,6 @@ dependencies = [
 [[package]]
 name = "symphonia-codec-vorbis"
 version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f025837c309cd69ffef572750b4a2257b59552c5399a5e49707cc5b1b85d1c73"
 dependencies = [
  "log",
  "symphonia-core",
