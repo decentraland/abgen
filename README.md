@@ -135,9 +135,18 @@ restore it - it never fetches or re-downloads:
 | `ABGEN_JIT_FAIL_TTL_S` | `60` | failure negative-cache TTL for entity JIT builds; concurrent identical requests single-flight per `{entity}:{platform}` |
 | `ABGEN_JIT_CONTENT_DIGEST` | `0` | freshness for content servers whose declared hashes are not content-addressed (the `@dcl/sdk-commands` preview server keys them by file path). Defaults to ON when `ABGEN_CATALYST_URL` points at a loopback host (a dev preview server), OFF otherwise; explicit values always win. When on, manifest requests re-download the entity's convertible content, sha256 it, and prune stale conversions when bytes changed under an unchanged hash. Changed non-glb files (textures/`.bin`) also invalidate every glb bundle of the entity. Debounced per entity via `ABGEN_REVALIDATE_DEBOUNCE_S` (default `2`) |
 | `ABGEN_UPSTREAM_AB_CDN` | unset | read-through to a production asset-bundle CDN (e.g. `https://abgen-cdn.decentraland.org`): manifest/bundle/LOD/ISS requests that 404 through every local and JIT lane are streamed from upstream without persisting anything locally. Lets a client point its whole optimized-assets base URL here (wearables/emotes keep working) while only local scene entities are built locally. Paths containing `b64-` preview ids are never proxied |
-| `ABGEN_UPSTREAM_AB_REGISTRY` | see right | upstream registry URL: records for entities without local bundles are answered with its versions. Default: `asset-bundle-registry-abgen.<domain>` when the CDN is `abgen-cdn.<domain>`, `asset-bundle-registry.<domain>` when it is `ab-cdn.<domain>`. `off` disables |
+| `ABGEN_UPSTREAM_AB_REGISTRY` | see right | upstream registry URL: records for entities without local bundles are answered with its versions. Default: `asset-bundle-registry-abgen.<domain>` when the CDN is `abgen-cdn.<domain>`, `asset-bundle-registry.<domain>` when it is `ab-cdn.<domain>`. `off` disables passthrough. Set `manifests` for a published CDN prefix such as `https://abgen-cdn.decentraland.org/dcl-dev`. |
 | `RUST_LOG` | `abgen=info,tower_http=info` | tracing filter |
 | `CONTENT_PG_CONNECTION_STRING` (or `POSTGRES_*` parts) | unset | content DB; URL form also mounts the signed registry routes |
+With `ABGEN_UPSTREAM_AB_REGISTRY=manifests`, `POST /entities/active` and
+`POST /entities/versions` resolve entities through the local content source and
+read `manifest/<entityId>_<platform>.json` under `ABGEN_UPSTREAM_AB_CDN`.
+Successful manifests supply their own platform version and build date. Missing
+and failed manifests leave that platform pending. An origin error or invalid
+manifest returns HTTP 502. Available and missing versions are cached for 30
+seconds. This mode serves already-published builds and skips the eager build
+trigger for these Registry requests.
+
 ### S3 space cache (read-through + write-back)
 Enabled when `ABGEN_S3_BUCKET` is non-empty (or `ABGEN_USE_SPACE=1`):
 - credentials, first match wins: `ABGEN_S3_ACCESS_KEY`/`ABGEN_S3_SECRET_KEY`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, or the ECS container role (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or `_FULL_URI`)

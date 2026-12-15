@@ -30,6 +30,7 @@ use status::*;
 use upstream::*;
 
 pub use dispatch::dispatch;
+pub(super) use entities::AbRecordJson;
 pub use entities::{post_entities_active, post_entities_versions};
 pub use status::{get_build_progress, health, livez, metrics, ping, readyz};
 

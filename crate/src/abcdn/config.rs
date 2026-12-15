@@ -26,6 +26,7 @@ pub struct Config {
     pub upstream_ab_cdn: Option<String>,
 
     pub upstream_ab_registry: Option<String>,
+    pub registry_from_manifests: bool,
 }
 
 impl Config {
@@ -46,6 +47,16 @@ impl Config {
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());
+
+        let registry_setting = env::var("ABGEN_UPSTREAM_AB_REGISTRY")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string());
+        let registry_from_manifests = registry_setting
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("manifests"));
+        if registry_from_manifests && upstream_ab_cdn.is_none() {
+            anyhow::bail!("ABGEN_UPSTREAM_AB_REGISTRY=manifests requires ABGEN_UPSTREAM_AB_CDN");
+        }
 
         let jit_content_digest = match env::var("ABGEN_JIT_CONTENT_DIGEST") {
             Ok(_) => crate::clihelp::env_bool("ABGEN_JIT_CONTENT_DIGEST", false),
@@ -84,10 +95,9 @@ impl Config {
             content_database_url: content_connection_string(),
             jit_content_digest,
             upstream_ab_cdn: upstream_ab_cdn.clone(),
-            upstream_ab_registry: match env::var("ABGEN_UPSTREAM_AB_REGISTRY")
-                .ok()
-                .map(|s| s.trim().trim_end_matches('/').to_string())
-            {
+            registry_from_manifests,
+            upstream_ab_registry: match registry_setting {
+                _ if registry_from_manifests => None,
                 Some(s) if s.eq_ignore_ascii_case("off") => None,
                 Some(s) if !s.is_empty() => Some(s),
                 _ => upstream_ab_cdn.as_deref().and_then(registry_for_ab_cdn),

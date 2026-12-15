@@ -4,6 +4,7 @@ pub mod handlers;
 pub mod index;
 pub mod lodjit;
 pub mod metrics;
+mod published_registry;
 pub mod range;
 pub mod routes;
 pub mod serve;
@@ -24,6 +25,19 @@ use self::config::Config;
 pub use self::state::{AppState, AppStateInner};
 
 pub async fn build_state(cfg: &Config) -> Result<AppState> {
+    let published_registry = if cfg.registry_from_manifests {
+        let cdn = cfg
+            .upstream_ab_cdn
+            .as_deref()
+            .context("ABGEN_UPSTREAM_AB_REGISTRY=manifests requires ABGEN_UPSTREAM_AB_CDN")?;
+        tracing::info!(
+            cdn,
+            "registry versions will come from published bundle manifests"
+        );
+        Some(published_registry::PublishedRegistry::new(cdn)?)
+    } else {
+        None
+    };
     let out_root = PathBuf::from(&cfg.abgen_out_root);
 
     tracing::info!(
@@ -337,7 +351,8 @@ pub async fn build_state(cfg: &Config) -> Result<AppState> {
     .with_dev_lanes(cfg.jit_content_digest, cfg.upstream_ab_cdn.clone())
     .with_upstream_ab_registry(cfg.upstream_ab_registry.clone())
     .with_registry_state(Some(contents_registry));
-    let inner = inner.with_content_db(content_db);
+    let mut inner = inner.with_content_db(content_db);
+    inner.published_registry = published_registry;
     Ok(Arc::new(inner))
 }
 

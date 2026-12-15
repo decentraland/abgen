@@ -339,7 +339,7 @@ fn eager_build_index(state: &AppState, entities: &[ResolvedEntity]) {
     });
 }
 
-type AbRecordJson = (serde_json::Value, serde_json::Value, serde_json::Value);
+pub(in crate::abcdn) type AbRecordJson = (serde_json::Value, serde_json::Value, serde_json::Value);
 
 fn is_parcel_pointer(p: &str) -> bool {
     match p.split_once(',') {
@@ -510,6 +510,27 @@ async fn ab_records_for(
     out
 }
 
+async fn registry_records(
+    state: &AppState,
+    ents: &[ResolvedEntity],
+) -> Result<std::collections::HashMap<String, AbRecordJson>, Response> {
+    if let Some(published) = &state.published_registry {
+        return published
+            .records(ents.iter().map(|entity| entity.entity_id.as_str()))
+            .await
+            .map_err(|error| {
+                tracing::warn!(error = %format!("{error:#}"), "published registry lookup failed");
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "published bundle manifests unavailable",
+                )
+                    .into_response()
+            });
+    }
+    eager_build_index(state, ents);
+    Ok(ab_records_for(state, ents).await)
+}
+
 pub async fn post_entities_versions(
     State(state): State<AppState>,
     Json(body): Json<serde_json::Value>,
@@ -522,9 +543,10 @@ pub async fn post_entities_versions(
         Ok(e) => e,
         Err(resp) => return resp,
     };
-    eager_build_index(&state, &ents);
-
-    let recs = ab_records_for(&state, &ents).await;
+    let recs = match registry_records(&state, &ents).await {
+        Ok(records) => records,
+        Err(response) => return response,
+    };
     let out: Vec<serde_json::Value> = ents
         .into_iter()
         .filter_map(|e| {
@@ -562,12 +584,14 @@ pub async fn post_entities_active(
         Ok(e) => e,
         Err(resp) => return resp,
     };
-    eager_build_index(&state, &ents);
     entities_active_records(&state, ents).await
 }
 
 async fn entities_active_records(state: &AppState, ents: Vec<ResolvedEntity>) -> Response {
-    let recs = ab_records_for(state, &ents).await;
+    let recs = match registry_records(state, &ents).await {
+        Ok(records) => records,
+        Err(response) => return response,
+    };
     let out = {
         ents.into_iter()
             .filter_map(|e| {
