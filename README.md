@@ -135,9 +135,32 @@ restore it - it never fetches or re-downloads:
 | `ABGEN_JIT_FAIL_TTL_S` | `60` | failure negative-cache TTL for entity JIT builds; concurrent identical requests single-flight per `{entity}:{platform}` |
 | `ABGEN_JIT_CONTENT_DIGEST` | `0` | freshness for content servers whose declared hashes are not content-addressed (the `@dcl/sdk-commands` preview server keys them by file path). Defaults to ON when `ABGEN_CATALYST_URL` points at a loopback host (a dev preview server), OFF otherwise; explicit values always win. When on, manifest requests re-download the entity's convertible content, sha256 it, and prune stale conversions when bytes changed under an unchanged hash. Changed non-glb files (textures/`.bin`) also invalidate every glb bundle of the entity. Debounced per entity via `ABGEN_REVALIDATE_DEBOUNCE_S` (default `2`) |
 | `ABGEN_UPSTREAM_AB_CDN` | unset | read-through to a production asset-bundle CDN (e.g. `https://abgen-cdn.decentraland.org`): manifest/bundle/LOD/ISS requests that 404 through every local and JIT lane are streamed from upstream without persisting anything locally. Lets a client point its whole optimized-assets base URL here (wearables/emotes keep working) while only local scene entities are built locally. Paths containing `b64-` preview ids are never proxied |
-| `ABGEN_UPSTREAM_AB_REGISTRY` | see right | upstream registry URL: records for entities without local bundles are answered with its versions. Default: `asset-bundle-registry-abgen.<domain>` when the CDN is `abgen-cdn.<domain>`, `asset-bundle-registry.<domain>` when it is `ab-cdn.<domain>`. `off` disables |
+| `ABGEN_UPSTREAM_AB_REGISTRY` | see right | upstream registry URL: records for entities without local bundles are answered with its versions. Default: `asset-bundle-registry-abgen.<domain>` when the CDN is `abgen-cdn.<domain>`, `asset-bundle-registry.<domain>` when it is `ab-cdn.<domain>`. `off` disables passthrough. Set `manifests` for a published CDN prefix such as `https://abgen-cdn.decentraland.org/dcl-dev`. |
 | `RUST_LOG` | `abgen=info,tower_http=info` | tracing filter |
 | `CONTENT_PG_CONNECTION_STRING` (or `POSTGRES_*` parts) | unset | content DB; URL form also mounts the signed registry routes |
+With `ABGEN_UPSTREAM_AB_REGISTRY=manifests`, `POST /entities/active` and
+`POST /entities/versions` resolve entities through the local content source and
+read the Windows and macOS `manifest/<entityId>_<platform>.json` files under
+`ABGEN_UPSTREAM_AB_CDN`. Successful manifests supply their platform version
+and build date. A missing or failed conversion leaves that platform pending.
+An unreadable manifest also leaves the platform pending when the batch has a
+usable version. A batch with a read error and no usable version returns HTTP
+502, as does a batch that exhausts its lookup deadline. The cache keeps
+successful reads for 15 minutes, missing conversions for two minutes and read
+errors for three seconds.
+
+This mode serves already-published builds and skips the eager build trigger
+for these Registry requests. Ordinary requests accept up to 2,000 pointers.
+A request with `world_name` can send up to 90,601. Small batches have four
+dedicated manifest fetch slots, and larger batches share 32. The manifest
+stage has a 10-second budget for small requests and 20 seconds for larger
+requests within a 27-second total lookup budget. World queries require an
+explicit `ABGEN_WORLDS_CONTENT_URL`. The resolver uses the configured content
+database when available. Its HTTP alternative requires a dcl-one Catalyst that
+honors `fields=content,pointers,metadata` as a local-only, denylist-aware
+projection, retaining the entity ID, type and timestamp. It sends requests in
+batches of at most 1,000 selectors.
+
 ### S3 space cache (read-through + write-back)
 Enabled when `ABGEN_S3_BUCKET` is non-empty (or `ABGEN_USE_SPACE=1`):
 - credentials, first match wins: `ABGEN_S3_ACCESS_KEY`/`ABGEN_S3_SECRET_KEY`, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, or the ECS container role (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or `_FULL_URI`)

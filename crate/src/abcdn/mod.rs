@@ -4,6 +4,7 @@ pub mod handlers;
 pub mod index;
 pub mod lodjit;
 pub mod metrics;
+mod published_registry;
 pub mod range;
 pub mod routes;
 pub mod serve;
@@ -24,6 +25,27 @@ use self::config::Config;
 pub use self::state::{AppState, AppStateInner};
 
 pub async fn build_state(cfg: &Config) -> Result<AppState> {
+    let published_registry = if cfg.registry_from_manifests {
+        let cdn = cfg
+            .upstream_ab_cdn
+            .as_deref()
+            .context("ABGEN_UPSTREAM_AB_REGISTRY=manifests requires ABGEN_UPSTREAM_AB_CDN")?;
+        tracing::info!(
+            cdn,
+            "registry versions will come from published bundle manifests"
+        );
+        Some(published_registry::PublishedRegistry::new(cdn)?)
+    } else {
+        None
+    };
+    let worlds_content_url = if cfg.registry_from_manifests {
+        let configured = std::env::var(crate::worlds::WORLDS_CONTENT_FALLBACK_ENV).ok();
+        configured
+            .as_deref()
+            .and_then(|url| crate::worlds::parse_content_fallback(Some(url)))
+    } else {
+        crate::worlds::content_fallback_from_env()
+    };
     let out_root = PathBuf::from(&cfg.abgen_out_root);
 
     tracing::info!(
@@ -162,10 +184,13 @@ pub async fn build_state(cfg: &Config) -> Result<AppState> {
         }
         None => {
             tracing::info!(catalyst = %cfg.content_url, "registry routes: catalyst proxy");
-            Arc::new(catalyst_source::CatalystEntitySource::new(
-                &cfg.content_url,
-                crate::worlds::content_fallback_from_env(),
-            ))
+            Arc::new(
+                catalyst_source::CatalystEntitySource::new(
+                    &cfg.content_url,
+                    worlds_content_url.clone(),
+                )
+                .with_local_entities_only(cfg.registry_from_manifests),
+            )
         }
     };
     let contents_registry = Arc::new(dcl_contents::registry::RegistryStateInner {
@@ -332,12 +357,13 @@ pub async fn build_state(cfg: &Config) -> Result<AppState> {
         lod_jit,
         index_build,
     )
-    .with_worlds_content_url(crate::worlds::content_fallback_from_env())
+    .with_worlds_content_url(worlds_content_url)
     .with_jit(jit_root, jit_cache, roots_distinct)
     .with_dev_lanes(cfg.jit_content_digest, cfg.upstream_ab_cdn.clone())
     .with_upstream_ab_registry(cfg.upstream_ab_registry.clone())
     .with_registry_state(Some(contents_registry));
-    let inner = inner.with_content_db(content_db);
+    let mut inner = inner.with_content_db(content_db);
+    inner.published_registry = published_registry;
     Ok(Arc::new(inner))
 }
 

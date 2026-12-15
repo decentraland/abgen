@@ -142,6 +142,12 @@ pub fn entity_ab_record(
         ab_version,
         ab_date,
     );
+    record_for_versions(versions)
+}
+
+pub(super) fn record_for_versions(
+    versions: serde_json::Value,
+) -> Option<(serde_json::Value, serde_json::Value, &'static str)> {
     if versions_empty(&versions) {
         return None;
     }

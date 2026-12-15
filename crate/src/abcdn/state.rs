@@ -89,6 +89,7 @@ pub struct AppStateInner {
     pub upstream_ab_registry: Option<String>,
 
     pub upstream_registry_cache: Cache<String, Option<UpstreamAbRecord>>,
+    pub(super) published_registry: Option<super::published_registry::PublishedRegistry>,
 
     pub revalidate_recent: Cache<String, ()>,
 
@@ -170,6 +171,7 @@ impl AppStateInner {
                 .max_capacity(100_000)
                 .time_to_live(env_ttl("ABGEN_UPSTREAM_REGISTRY_TTL_S", 300))
                 .build(),
+            published_registry: None,
             revalidate_recent: Cache::builder()
                 .max_capacity(10_000)
                 .time_to_live(env_ttl("ABGEN_REVALIDATE_DEBOUNCE_S", 2))

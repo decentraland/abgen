@@ -50,6 +50,8 @@ ENV:
                             to read-through on local+JIT misses (keeps wearables/emotes
                             working when a client points its whole optimized-assets base
                             URL here); unset disables
+  ABGEN_UPSTREAM_AB_REGISTRY  set to manifests to read entity versions from
+                            published manifests under ABGEN_UPSTREAM_AB_CDN
   AB_REGISTRY_PG_CONNECTION_STRING  optional registry Postgres DB
                             (denylist + spawn overrides; migrations run on boot)
   API_ADMIN_TOKEN           optional bearer token guarding the queue/admin routes

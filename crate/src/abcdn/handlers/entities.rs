@@ -1,8 +1,25 @@
 use super::*;
 
 const MAX_POINTERS: usize = 200;
+const MAX_PUBLISHED_POINTERS: usize = 2_000;
+// A world boot request can contain the entire parcel grid.
+const MAX_WORLD_POINTERS: usize = 301 * 301;
+const PUBLISHED_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(18);
+// Leave headroom for Catalyst's 30-second Registry forwarding timeout.
+const PUBLISHED_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(27);
 
-fn parse_pointers(body: &serde_json::Value) -> Result<Vec<String>, (StatusCode, &'static str)> {
+fn pointer_limit(published: bool, world: bool) -> usize {
+    match (published, world) {
+        (true, true) => MAX_WORLD_POINTERS,
+        (true, false) => MAX_PUBLISHED_POINTERS,
+        (false, _) => MAX_POINTERS,
+    }
+}
+
+fn parse_pointers(
+    body: &serde_json::Value,
+    limit: usize,
+) -> Result<Vec<String>, (StatusCode, &'static str)> {
     let pointers: Vec<String> = body
         .get("pointers")
         .and_then(|p| p.as_array())
@@ -18,7 +35,7 @@ fn parse_pointers(body: &serde_json::Value) -> Result<Vec<String>, (StatusCode, 
             "pointers must be a non-empty array",
         ));
     }
-    if pointers.len() > MAX_POINTERS {
+    if pointers.len() > limit {
         return Err((StatusCode::BAD_REQUEST, "too many pointers"));
     }
     Ok(pointers)
@@ -145,28 +162,22 @@ async fn fetch_entities(
 fn active_by_pointer(pointers: &[String], ents: Vec<ResolvedEntity>) -> Vec<ResolvedEntity> {
     use std::collections::{HashMap, HashSet};
 
-    let wanted: Vec<String> = pointers.iter().map(|p| p.trim().to_lowercase()).collect();
-    let lowered: Vec<Vec<String>> = ents
-        .iter()
-        .map(|e| e.pointers.iter().map(|p| p.trim().to_lowercase()).collect())
-        .collect();
-    let ids: Vec<String> = ents.iter().map(|e| e.entity_id.to_lowercase()).collect();
-
+    let wanted: HashSet<String> = pointers.iter().map(|p| p.trim().to_lowercase()).collect();
     let mut winner: HashMap<&str, usize> = HashMap::new();
-    for w in &wanted {
-        for i in 0..ents.len() {
-            if !(lowered[i].iter().any(|p| p == w) || ids[i] == *w) {
+    for (i, entity) in ents.iter().enumerate() {
+        let keys = entity
+            .pointers
+            .iter()
+            .map(|pointer| pointer.trim().to_lowercase())
+            .chain(std::iter::once(entity.entity_id.to_lowercase()));
+        for key in keys {
+            let Some(pointer) = wanted.get(key.as_str()) else {
                 continue;
-            }
-            let better = match winner.get(w.as_str()) {
-                None => true,
-                Some(&j) => {
-                    (ents[i].timestamp, &ents[i].entity_id)
-                        > (ents[j].timestamp, &ents[j].entity_id)
-                }
             };
-            if better {
-                winner.insert(w.as_str(), i);
+            let best = winner.entry(pointer).or_insert(i);
+            let prior = &ents[*best];
+            if (entity.timestamp, &entity.entity_id) > (prior.timestamp, &prior.entity_id) {
+                *best = i;
             }
         }
     }
@@ -192,6 +203,9 @@ async fn resolve_world_entities(
     pointers: &[String],
 ) -> Result<Vec<ResolvedEntity>, Response> {
     let Some(url) = state.worlds_content_url.clone() else {
+        if state.published_registry.is_some() {
+            return Ok(Vec::new());
+        }
         tracing::warn!(
             world = %name,
             "world_name given but the worlds content lane is disabled — falling back to pointer resolution"
@@ -202,23 +216,42 @@ async fn resolve_world_entities(
         return Ok(Vec::new());
     }
     let name_q = name.to_string();
-    let secs = crate::worlds::SERVE_FETCH_TIMEOUT_SECS;
+    let published = state.published_registry.is_some();
     let fetched = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<serde_json::Value>> {
-        let scenes = crate::worlds::resolve_world_bounded(&url, &name_q, secs)?;
-        Ok(scenes
-            .iter()
-            .filter_map(|s| match crate::worlds::fetch_scene_entity(s, secs) {
-                Ok(v) => Some(v),
-                Err(e) => {
+        let started = std::time::Instant::now();
+        let remaining_secs = || {
+            if published {
+                let remaining = PUBLISHED_RESOLVE_TIMEOUT.saturating_sub(started.elapsed());
+                anyhow::ensure!(!remaining.is_zero(), "world entity resolution timed out");
+                Ok(remaining.as_secs().max(1))
+            } else {
+                Ok(crate::worlds::SERVE_FETCH_TIMEOUT_SECS)
+            }
+        };
+        let scenes = match crate::worlds::resolve_world_bounded(&url, &name_q, remaining_secs()?) {
+            Ok(scenes) => scenes,
+            Err(error) if published && super::super::catalyst_source::world_not_found(&error) => {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
+        let mut entities = Vec::new();
+        for scene in &scenes {
+            match crate::worlds::fetch_scene_entity(scene, remaining_secs()?) {
+                Ok(entity) => entities.push(entity),
+                // Manifest mode refuses an incomplete world so an outage
+                // cannot appear to have removed a published scene.
+                Err(error) if published => return Err(error),
+                Err(error) => {
                     tracing::warn!(
-                        entity = %s.entity_id,
-                        error = %format!("{e:#}"),
+                        entity = %scene.entity_id,
+                        error = %format!("{error:#}"),
                         "world scene entity fetch failed"
                     );
-                    None
                 }
-            })
-            .collect())
+            }
+        }
+        Ok(entities)
     })
     .await;
     let raw_entities = match fetched {
@@ -339,7 +372,7 @@ fn eager_build_index(state: &AppState, entities: &[ResolvedEntity]) {
     });
 }
 
-type AbRecordJson = (serde_json::Value, serde_json::Value, serde_json::Value);
+pub(in crate::abcdn) type AbRecordJson = (serde_json::Value, serde_json::Value, serde_json::Value);
 
 fn is_parcel_pointer(p: &str) -> bool {
     match p.split_once(',') {
@@ -510,21 +543,68 @@ async fn ab_records_for(
     out
 }
 
+async fn registry_records(
+    state: &AppState,
+    ents: &[ResolvedEntity],
+    deadline: tokio::time::Instant,
+) -> Result<std::collections::HashMap<String, AbRecordJson>, Response> {
+    if let Some(published) = &state.published_registry {
+        return published
+            .records(
+                ents.iter().map(|entity| entity.entity_id.as_str()),
+                deadline,
+            )
+            .await
+            .map_err(|error| {
+                tracing::warn!(error = %format!("{error:#}"), "published registry lookup failed");
+                (
+                    StatusCode::BAD_GATEWAY,
+                    "published bundle manifests unavailable",
+                )
+                    .into_response()
+            });
+    }
+    eager_build_index(state, ents);
+    Ok(ab_records_for(state, ents).await)
+}
+
+async fn resolve_registry_entities(
+    state: &AppState,
+    world: Option<String>,
+    pointers: Vec<String>,
+) -> Result<Vec<ResolvedEntity>, Response> {
+    let resolve = async {
+        match world {
+            Some(name) => resolve_world_entities(state, &name, &pointers).await,
+            None => resolve_entities(state, pointers).await,
+        }
+    };
+    if state.published_registry.is_none() {
+        return resolve.await;
+    }
+    tokio::time::timeout(PUBLISHED_RESOLVE_TIMEOUT, resolve)
+        .await
+        .map_err(|_| resolver_unavailable())?
+}
+
 pub async fn post_entities_versions(
     State(state): State<AppState>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    let pointers = match parse_pointers(&body) {
+    let deadline = tokio::time::Instant::now() + PUBLISHED_REQUEST_TIMEOUT;
+    let limit = pointer_limit(state.published_registry.is_some(), false);
+    let pointers = match parse_pointers(&body, limit) {
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
-    let ents = match resolve_entities(&state, pointers).await {
+    let ents = match resolve_registry_entities(&state, None, pointers).await {
         Ok(e) => e,
         Err(resp) => return resp,
     };
-    eager_build_index(&state, &ents);
-
-    let recs = ab_records_for(&state, &ents).await;
+    let recs = match registry_records(&state, &ents, deadline).await {
+        Ok(records) => records,
+        Err(response) => return response,
+    };
     let out: Vec<serde_json::Value> = ents
         .into_iter()
         .filter_map(|e| {
@@ -546,28 +626,32 @@ pub async fn post_entities_active(
     Query(query): Query<std::collections::HashMap<String, String>>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    let pointers = match parse_pointers(&body) {
-        Ok(p) => p,
-        Err(e) => return e.into_response(),
-    };
     let world = query
         .get("world_name")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let ents = match world {
-        Some(name) => resolve_world_entities(&state, &name, &pointers).await,
-        None => resolve_entities(&state, pointers).await,
+    let deadline = tokio::time::Instant::now() + PUBLISHED_REQUEST_TIMEOUT;
+    let limit = pointer_limit(state.published_registry.is_some(), world.is_some());
+    let pointers = match parse_pointers(&body, limit) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
     };
-    let ents = match ents {
+    let ents = match resolve_registry_entities(&state, world, pointers).await {
         Ok(e) => e,
         Err(resp) => return resp,
     };
-    eager_build_index(&state, &ents);
-    entities_active_records(&state, ents).await
+    entities_active_records(&state, ents, deadline).await
 }
 
-async fn entities_active_records(state: &AppState, ents: Vec<ResolvedEntity>) -> Response {
-    let recs = ab_records_for(state, &ents).await;
+async fn entities_active_records(
+    state: &AppState,
+    ents: Vec<ResolvedEntity>,
+    deadline: tokio::time::Instant,
+) -> Response {
+    let recs = match registry_records(state, &ents, deadline).await {
+        Ok(records) => records,
+        Err(response) => return response,
+    };
     let out = {
         ents.into_iter()
             .filter_map(|e| {
@@ -598,7 +682,28 @@ async fn entities_active_records(state: &AppState, ents: Vec<ResolvedEntity>) ->
 
 #[cfg(test)]
 mod active_tests {
-    use super::{active_by_pointer, ResolvedEntity};
+    use super::{active_by_pointer, parse_pointers, pointer_limit, ResolvedEntity};
+
+    #[test]
+    fn published_registry_reserves_the_full_grid_for_world_requests() {
+        let ordinary = serde_json::json!({"pointers": vec!["0,0"; 2_000]});
+        assert!(parse_pointers(&ordinary, pointer_limit(false, false)).is_err());
+        assert_eq!(
+            parse_pointers(&ordinary, pointer_limit(true, false))
+                .unwrap()
+                .len(),
+            2_000
+        );
+        let grid = serde_json::json!({"pointers": vec!["0,0"; 90_601]});
+        assert!(parse_pointers(&grid, pointer_limit(true, false)).is_err());
+        assert_eq!(
+            parse_pointers(&grid, pointer_limit(true, true))
+                .unwrap()
+                .len(),
+            90_601
+        );
+        assert!(parse_pointers(&grid, pointer_limit(false, true)).is_err());
+    }
 
     fn ent(id: &str, ts: i64, pointers: &[&str]) -> ResolvedEntity {
         ResolvedEntity {
