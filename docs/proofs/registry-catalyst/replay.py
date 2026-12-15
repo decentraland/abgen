@@ -152,7 +152,13 @@ def run(abgen, catalyst, fixture):
             if max(len(body.get("pointers", [])), len(body.get("ids", []))) > 1000:
                 return self.reply(400, b"Too many content selectors")
             keys = set(body.get("pointers", []) + body.get("ids", []))
-            rows = [doc for doc in docs if keys.intersection(set(doc["pointers"]) | {doc["id"]})]
+            # Catalyst always includes the identity and timestamp for this projection.
+            fields = ("id", "type", "timestamp", "content", "pointers", "metadata")
+            rows = [
+                {field: doc[field] for field in fields}
+                for doc in docs
+                if keys.intersection(set(doc["pointers"]) | {doc["id"]})
+            ]
             self.reply(200, json.dumps(rows).encode(), "application/json")
 
     class FixtureServer(ThreadingHTTPServer):

@@ -5,6 +5,8 @@ const MAX_PUBLISHED_POINTERS: usize = 2_000;
 // A world boot request can contain the entire parcel grid.
 const MAX_WORLD_POINTERS: usize = 301 * 301;
 const PUBLISHED_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(18);
+// Leave headroom for Catalyst's 30-second Registry forwarding timeout.
+const PUBLISHED_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(27);
 
 fn pointer_limit(published: bool, world: bool) -> usize {
     match (published, world) {
@@ -544,10 +546,14 @@ async fn ab_records_for(
 async fn registry_records(
     state: &AppState,
     ents: &[ResolvedEntity],
+    deadline: tokio::time::Instant,
 ) -> Result<std::collections::HashMap<String, AbRecordJson>, Response> {
     if let Some(published) = &state.published_registry {
         return published
-            .records(ents.iter().map(|entity| entity.entity_id.as_str()))
+            .records(
+                ents.iter().map(|entity| entity.entity_id.as_str()),
+                deadline,
+            )
             .await
             .map_err(|error| {
                 tracing::warn!(error = %format!("{error:#}"), "published registry lookup failed");
@@ -585,6 +591,7 @@ pub async fn post_entities_versions(
     State(state): State<AppState>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
+    let deadline = tokio::time::Instant::now() + PUBLISHED_REQUEST_TIMEOUT;
     let limit = pointer_limit(state.published_registry.is_some(), false);
     let pointers = match parse_pointers(&body, limit) {
         Ok(p) => p,
@@ -594,7 +601,7 @@ pub async fn post_entities_versions(
         Ok(e) => e,
         Err(resp) => return resp,
     };
-    let recs = match registry_records(&state, &ents).await {
+    let recs = match registry_records(&state, &ents, deadline).await {
         Ok(records) => records,
         Err(response) => return response,
     };
@@ -623,6 +630,7 @@ pub async fn post_entities_active(
         .get("world_name")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let deadline = tokio::time::Instant::now() + PUBLISHED_REQUEST_TIMEOUT;
     let limit = pointer_limit(state.published_registry.is_some(), world.is_some());
     let pointers = match parse_pointers(&body, limit) {
         Ok(p) => p,
@@ -632,11 +640,15 @@ pub async fn post_entities_active(
         Ok(e) => e,
         Err(resp) => return resp,
     };
-    entities_active_records(&state, ents).await
+    entities_active_records(&state, ents, deadline).await
 }
 
-async fn entities_active_records(state: &AppState, ents: Vec<ResolvedEntity>) -> Response {
-    let recs = match registry_records(state, &ents).await {
+async fn entities_active_records(
+    state: &AppState,
+    ents: Vec<ResolvedEntity>,
+    deadline: tokio::time::Instant,
+) -> Response {
+    let recs = match registry_records(state, &ents, deadline).await {
         Ok(records) => records,
         Err(response) => return response,
     };

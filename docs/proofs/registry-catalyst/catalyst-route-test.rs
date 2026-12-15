@@ -125,10 +125,9 @@ async fn published_registry_cutover() {
     assert_eq!(status, StatusCode::OK, "{rows}");
     let rows = rows.as_array().unwrap();
     assert_eq!(rows.len(), 17, "{rows:?}");
-    assert!(
-        rows.iter()
-            .all(|row| row["versions"]["assets"]["windows"]["version"] == "v1020")
-    );
+    assert!(rows
+        .iter()
+        .all(|row| row["versions"]["assets"]["windows"]["version"] == "v1020"));
     println!(
         "90,601 world selectors reach the real worlds resolver and return its 17 published scenes"
     );
@@ -154,8 +153,19 @@ async fn published_registry_cutover() {
     assert_eq!(rows, json!([]));
     println!("Missing and failed manifests -> 200 with no advertised entity");
 
+    let (status, rows) = call_json(
+        &app,
+        "POST",
+        active,
+        Some(json!({"pointers":[fixtures[1]["pointer"], "97,95"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(rows[0]["id"], fixtures[1]["id"]);
     let (status, body) = call_json(&app, "POST", active, Some(json!({"pointers":["97,95"]}))).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    tokio::time::sleep(std::time::Duration::from_millis(3_100)).await;
     let (status, rows) = call_json(&app, "POST", active, Some(json!({"pointers":["97,95"]}))).await;
     assert_eq!(status, StatusCode::OK, "{rows}");
     assert_eq!(
@@ -166,7 +176,7 @@ async fn published_registry_cutover() {
         rows[0]["versions"]["assets"]["mac"]["version"], "",
         "{rows}"
     );
-    println!("Manifest origin HTTP 503 -> 502, next lookup recovers without a restart");
+    println!("Manifest 503 preserves healthy rows, returns 502 alone and recovers after the short cache window");
 
     let (_, _, _) = call(&app, "GET", &first_path, None).await;
     let wrong = first_path.replace("/v1002/", "/v1003/");

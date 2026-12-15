@@ -42,8 +42,9 @@ python3 -B /proof/replay.py run /bin-mount/abgen /bin-mount/catalyst_explore /fi
 The replay checks the network boundary, HTTP status codes, Registry versions and
 build dates, full bytes for one asset per manifest, the warm Catalyst cache, and
 the number of origin requests. It also exercises a missing manifest, a failed
-conversion, a temporarily unavailable manifest and Catalyst’s active-entity
-denylist. It submits 1,001 ordinary pointers to a fixture enforcing the real
+conversion, and Catalyst’s active-entity denylist. A temporarily unavailable
+manifest leaves healthy rows in a mixed batch. A request for that item alone
+returns 502 until the three-second error cache expires. It submits 1,001 ordinary pointers to a fixture enforcing the real
 Content API's 1,000-selector limit. A 90,601-pointer world request exercises
 the worlds resolver against 17 CID-verified local scenes. The proof checks
 that the org-only pointer -105,-12 stays absent and its manifest returns 404
