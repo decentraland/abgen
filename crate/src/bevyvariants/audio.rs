@@ -9,7 +9,8 @@
 //! decodes sample-exact and loops seamlessly, while the Explorer's decoder returns the tail
 //! padding of an Ogg Vorbis stream, so a variant would put a gap in a seamless loop. The source
 //! is decoded gapless: the encoder delay and padding its container records (the end granule of
-//! an Ogg stream, the LAME tag of an MP3) are trimmed, not carried into the variant.
+//! an Ogg stream, the LAME tag of an MP3) are trimmed, not carried into the variant. An MP3
+//! without a LAME tag is decoded as it is.
 //!
 //! A clip that is already mono,
 //! does not decode, declares a sample rate above [`AUDIO_MAX_RATE`] or more than
@@ -31,9 +32,12 @@ use std::num::{NonZeroU32, NonZeroU8};
 use std::sync::OnceLock;
 
 use symphonia::core::audio::AudioBuffer;
-use symphonia::core::codecs::{CodecRegistry, DecoderOptions};
+use symphonia::core::codecs::{
+    CodecParameters, CodecRegistry, DecoderOptions, CODEC_TYPE_MP1, CODEC_TYPE_MP2, CODEC_TYPE_MP3,
+    CODEC_TYPE_VORBIS,
+};
 use symphonia::core::errors::Error as SymError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
@@ -159,6 +163,31 @@ pub fn decode_info(bytes: &[u8]) -> Result<(usize, u32, usize), NoAudioVariant> 
     Ok((d.channels, d.sample_rate, d.mono.len()))
 }
 
+/// The clip's container, opened with or without gapless trimming. Gapless, a reader marks the
+/// delay and padding frames of each packet and the MP3 and Vorbis decoders drop them from the
+/// buffers they return.
+fn open(bytes: &[u8], gapless: bool) -> Result<Box<dyn FormatReader>, NoAudioVariant> {
+    // An owned copy: the stream's source is a `'static` trait object.
+    let mss = MediaSourceStream::new(
+        Box::new(Cursor::new(bytes.to_vec())),
+        MediaSourceStreamOptions::default(),
+    );
+    let options = FormatOptions {
+        enable_gapless: gapless,
+        ..FormatOptions::default()
+    };
+    symphonia::default::get_probe()
+        .format(&Hint::new(), mss, &options, &MetadataOptions::default())
+        .map(|probed| probed.format)
+        .map_err(|_| NoAudioVariant::Undecodable)
+}
+
+/// The id and codec parameters of the track a clip is decoded from.
+fn default_track(format: &dyn FormatReader) -> Result<(u32, CodecParameters), NoAudioVariant> {
+    let t = format.default_track().ok_or(NoAudioVariant::Undecodable)?;
+    Ok((t.id, t.codec_params.clone()))
+}
+
 /// Decode every frame of the default track, averaging each frame's channels. A packet the
 /// decoder reports as malformed is skipped, as a player skips it (an MP3 cut out of a longer
 /// one starts with such frames), up to [`too_many_skipped`]; past that, and on any other
@@ -167,29 +196,17 @@ pub fn decode_info(bytes: &[u8]) -> Result<(usize, u32, usize), NoAudioVariant> 
 /// `reject_mono` stops at the first buffer of a one-channel clip.
 fn decode(bytes: &[u8], reject_mono: bool, limits: Limits) -> Result<Decoded, NoAudioVariant> {
     use NoAudioVariant::{AlreadyMono, TooLong, Undecodable, Unsupported};
-    // An owned copy: the stream's source is a `'static` trait object.
-    let mss = MediaSourceStream::new(
-        Box::new(Cursor::new(bytes.to_vec())),
-        MediaSourceStreamOptions::default(),
-    );
-    let mut format = symphonia::default::get_probe()
-        .format(
-            &Hint::new(),
-            mss,
-            // Gapless: the readers mark the delay and padding frames of each packet and
-            // the MP3 and Vorbis decoders drop them from the buffers they return.
-            &FormatOptions {
-                enable_gapless: true,
-                ..FormatOptions::default()
-            },
-            &MetadataOptions::default(),
-        )
-        .map_err(|_| Undecodable)?
-        .format;
-    let (track_id, params) = {
-        let t = format.default_track().ok_or(Undecodable)?;
-        (t.id, t.codec_params.clone())
-    };
+    // Gapless where the container records the trim exactly. An MP3 without a LAME tag has no
+    // delay or padding to trim, and its frame count may be an estimate from the bitrate, which
+    // the gapless reader would cut the clip at: such a clip is decoded as it is.
+    let mut format = open(bytes, true)?;
+    let (mut track_id, mut params) = default_track(format.as_ref())?;
+    if [CODEC_TYPE_MP1, CODEC_TYPE_MP2, CODEC_TYPE_MP3].contains(&params.codec)
+        && (params.delay.is_none() || params.padding.is_none())
+    {
+        format = open(bytes, false)?;
+        (track_id, params) = default_track(format.as_ref())?;
+    }
     if reject_mono && params.channels.is_some_and(|c| c.count() == 1) {
         return Err(AlreadyMono);
     }
@@ -282,6 +299,16 @@ fn decode(bytes: &[u8], reject_mono: bool, limits: Limits) -> Result<Decoded, No
     }
     if too_many_skipped(skipped, packets) {
         return Err(Undecodable);
+    }
+    // An Ogg Vorbis stream ends at its last page's granule position, and what the last block
+    // decodes past it is the encoder's padding. The reader trims that, except on a stream
+    // whose audio fits in its first audio page, which it queues before it knows the end.
+    let vorbis_frames = (params.codec == CODEC_TYPE_VORBIS)
+        .then_some(params.n_frames)
+        .flatten()
+        .and_then(|n| usize::try_from(n).ok());
+    if let Some(n) = vorbis_frames {
+        mono.truncate(n);
     }
     match first {
         Some((channels, sample_rate)) if !mono.is_empty() => Ok(Decoded {
@@ -384,8 +411,8 @@ mod tests {
         let wav = sine_wav(2, 48_000, 0.5);
         let ogg = mono_ogg(&wav).unwrap();
         assert_eq!(&ogg[..4], b"OggS");
-        // Decoded gapless, the variant has the source's frame count exactly: the encoder's
-        // tail padding is past the stream's end granule.
+        // Decoded here, the variant has the source's frame count exactly: the encoder's tail
+        // padding is past the stream's end granule.
         assert_eq!(decode_info(&ogg).unwrap(), (1, 48_000, 24_000));
         for (rate, seconds, frames) in [(22_050, 0.3, 6_615), (44_100, 0.1, 4_410)] {
             let ogg = mono_ogg(&sine_wav(2, rate, seconds)).unwrap();
@@ -509,6 +536,25 @@ mod tests {
     }
 
     #[test]
+    fn an_mp3_without_a_lame_tag_is_decoded_as_it_is() {
+        // The fixture is a 20-byte ID3 tag, a 182-byte info frame (frame count, encoder
+        // delay and padding), then 12 audio frames of 576 samples. With the tag, the delay
+        // and padding are trimmed.
+        assert_eq!(
+            decode_info(STEREO_MP3).unwrap(),
+            (2, 22_050, FIXTURE_FRAMES)
+        );
+        // Without it there is nothing to trim by, and the frame count the reader has is an
+        // estimate: every decoded frame is kept.
+        let (channels, rate, frames) = decode_info(&STEREO_MP3[202..]).unwrap();
+        assert_eq!((channels, rate), (2, 22_050));
+        assert!(
+            frames.is_multiple_of(576) && frames > FIXTURE_FRAMES && frames <= 12 * 576,
+            "{frames} frames"
+        );
+    }
+
+    #[test]
     fn a_clip_cut_short_still_gets_a_variant() {
         let cut = &STEREO_MP3[..STEREO_MP3.len() - 50];
         let ogg = mono_ogg(cut).unwrap();
@@ -600,7 +646,6 @@ mod tests {
     /// The decoder's answer to a Vorbis stream whose setup header starts with `codebook`:
     /// the identification header, then the setup header up to and including that data.
     fn vorbis_setup_error(codebook: &Bits) -> Option<&'static str> {
-        use symphonia::core::codecs::{CodecParameters, CODEC_TYPE_VORBIS};
         let mut extra = Vec::new();
         extra.extend_from_slice(b"\x01vorbis");
         extra.extend_from_slice(&0u32.to_le_bytes());

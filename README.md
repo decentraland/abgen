@@ -480,7 +480,8 @@ release, never on the machine or thread count; a new libzstd release is a `TEX_G
 - audio (format `ogg-mono`, class `a`, generation 1), **off by default** (`ABGEN_BEVY_AUDIO=1`
   on the server and the lambda, `--bevy-audio` / `--bevy-no-audio` on `abgen-corpus`): every
   `.mp3` or `.ogg` file (extension matched case-insensitively) is decoded gapless (symphonia,
-  pure Rust; the encoder delay and padding the source's container records are trimmed), each frame is averaged across its channels to one (`(l + r) / 2` for
+  pure Rust; the encoder delay and padding the source's container records are trimmed: the end
+  granule of an Ogg stream, the LAME tag of an MP3, and an MP3 without one is decoded as it is), each frame is averaged across its channels to one (`(l + r) / 2` for
   stereo) at the source sample rate, with no resampling, and encoded as Ogg Vorbis (libvorbis
   through `vorbis_rs`; VBR quality 0.3, fixed stream serial 0, so the bytes depend on the clip
   alone). The variant is named by the source CID, has no `.br` sidecar and is listed with

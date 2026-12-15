@@ -117,6 +117,8 @@ mod tests {
         assert_eq!(bitset.count(), 12);
     }
 
+    // abgen: the loop asserts that the iterator is empty; clippy reports it as `never_loop`.
+    #[allow(clippy::never_loop)]
     #[test]
     fn verify_bitset_iter() {
         let mut bitset: BitSet256 = Default::default();

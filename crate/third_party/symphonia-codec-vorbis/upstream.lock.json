@@ -14,7 +14,7 @@
   "normalization": "Exact bytes of the published crates.io package (the .crate whose SHA256 is crate_sha256, as abgen's Cargo.lock recorded it before this copy replaced it), with the listed patches applied. Repository .gitattributes disables newline conversion for this subtree. SHA256 manifests are UTF-8 with LF lines and lexicographically sorted package-relative paths. No Cargo cache marker is imported. rustfmt.toml, verify.py and patches/ are abgen's additions; rustfmt.toml turns formatting off for this subtree.",
   "manifests": {
     "upstream-files.sha256": "8cc50b1e174397f1c317d9b40ff5290adb040c4bc0b53be3cc69525eaa754149",
-    "checksums.sha256": "b2affa3ce6ea63a190b17328d8763cb7be2f1c9bf628ca4c925484726a9483eb"
+    "checksums.sha256": "8fe9d5b37ea0a7770f532ab59f77714e73d4f7c0043d190687a21ae3734f03e5"
   },
   "patches": [
     {
@@ -26,10 +26,10 @@
       ]
     },
     {
-      "path": "patches/0002-allow-explicit-counter-loop.patch",
-      "sha256": "0775018478637641e523e48625582712aeddd75545c8d578bddcbdcc4431000e",
+      "path": "patches/0002-allow-newer-clippy-lints.patch",
+      "sha256": "9e93d8a8e77df2d4438102bccad4647c1b6c31353f6ae16b191a134754a37981",
       "changes": [
-        "Allow clippy::explicit_counter_loop beside the lints upstream already allows crate-wide: abgen's clippy run covers this copy and is newer than upstream's; no code change"
+        "Allow two lints that abgen's clippy run, which covers this copy and its tests and is newer than upstream's, reports on the published code: clippy::explicit_counter_loop crate-wide, beside the lints upstream already allows, and clippy::never_loop on one test; no code change"
       ]
     }
   ],
