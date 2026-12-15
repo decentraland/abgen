@@ -184,10 +184,13 @@ pub async fn build_state(cfg: &Config) -> Result<AppState> {
         }
         None => {
             tracing::info!(catalyst = %cfg.content_url, "registry routes: catalyst proxy");
-            Arc::new(catalyst_source::CatalystEntitySource::new(
-                &cfg.content_url,
-                worlds_content_url.clone(),
-            ))
+            Arc::new(
+                catalyst_source::CatalystEntitySource::new(
+                    &cfg.content_url,
+                    worlds_content_url.clone(),
+                )
+                .with_local_entities_only(cfg.registry_from_manifests),
+            )
         }
     };
     let contents_registry = Arc::new(dcl_contents::registry::RegistryStateInner {

@@ -15,6 +15,7 @@ const MAX_CONTENT_SELECTORS: usize = 1_000;
 pub struct CatalystEntitySource {
     base: String,
     worlds_url: Option<String>,
+    local_entities_only: bool,
     agent: ureq::Agent,
 }
 
@@ -27,12 +28,25 @@ impl CatalystEntitySource {
         Self {
             base: base.trim_end_matches('/').to_string(),
             worlds_url,
+            local_entities_only: false,
             agent,
         }
     }
 
+    pub(super) fn with_local_entities_only(mut self, enabled: bool) -> Self {
+        self.local_entities_only = enabled;
+        self
+    }
+
     fn post_active(&self, body: serde_json::Value) -> Result<Vec<ActiveEntity>, ApiError> {
-        let url = format!("{}/entities/active", self.base);
+        // dcl-one's projection performs a local, denylist-aware lookup. Its
+        // ordinary active-entity route can hydrate misses from read-through peers.
+        let query = if self.local_entities_only {
+            "?fields=content,pointers,metadata"
+        } else {
+            ""
+        };
+        let url = format!("{}/entities/active{query}", self.base);
         let resp = self
             .agent
             .post(&url)

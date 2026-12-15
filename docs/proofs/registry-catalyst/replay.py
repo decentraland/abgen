@@ -141,11 +141,14 @@ def run(abgen, catalyst, fixture):
         do_HEAD = do_GET
 
         def do_POST(self):
-            path = self.path.partition("?")[0]
+            path, _, query = self.path.partition("?")
             hits[path] += 1
             if path != "/content/entities/active":
                 return self.reply(404)
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if query != "fields=content,pointers,metadata":
+                hits["/content/unscoped-lookup"] += 1
+                return self.reply(500, b"unscoped lookup would contact read-through peers")
             if max(len(body.get("pointers", [])), len(body.get("ids", []))) > 1000:
                 return self.reply(400, b"Too many content selectors")
             keys = set(body.get("pointers", []) + body.get("ids", []))
@@ -200,6 +203,7 @@ def run(abgen, catalyst, fixture):
                 legacy = [n for p, n in hits.items() if p.startswith("/legacy/")]
                 assert legacy == [1], hits
                 assert hits["/legacy" + org_only_key] == 0, hits
+                assert hits["/content/unscoped-lookup"] == 0, hits
                 assert hits["/dcl-dev" + org_only_key] == 1, hits
                 assert all(org_only not in p for p in hits if p.startswith("/content/")), hits
                 for case in cases:

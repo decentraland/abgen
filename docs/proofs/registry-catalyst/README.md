@@ -47,7 +47,9 @@ denylist. It submits 1,001 ordinary pointers to a fixture enforcing the real
 Content API's 1,000-selector limit. A 90,601-pointer world request exercises
 the worlds resolver against 17 CID-verified local scenes. The proof checks
 that the org-only pointer -105,-12 stays absent and its manifest returns 404
-while the retired origin can serve that manifest. The unreachable-legacy control demonstrates why leaving a failing
+while the retired origin can serve that manifest. The fixture enforces
+Catalyst's local-only content projection and records any attempt to use
+the ordinary read-through lookup. The unreachable-legacy control demonstrates why leaving a failing
 primary source configured can block a working result origin.
 
 ## Local cutover settings
