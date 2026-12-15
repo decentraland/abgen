@@ -78,6 +78,18 @@ The Bevy variants lane follows both rules: a code-bound or `_normalMap` image ta
 (BC5), and a world `*_skybox` image is encoded under the same 4096x2048 box as a variant of its own
 (`{cid}_{slot}_skybox`) instead of `BEVY_TEXTURE_MAX`.
 
+The Unity explorer does not load the scene sky from these bundles. It fetches the image set on the
+scene's `Skybox` component through the media converter and, in a world, asks for the same 4096x2048
+box whatever the file is called; an image that is only named `*_skybox` gets the standard size there.
+So the two sides agree only when a world's sky image is both named `*_skybox` and set on the `Skybox`
+component, which is the convention to give creators:
+
+| Sky image in a world | `abgen` outputs | Unity explorer |
+|---|---|---|
+| Named `*_skybox` and set on `Skybox` | 4096x2048 | 4096x2048 |
+| Set on `Skybox`, any other name | platform cap | 4096x2048 |
+| Named `*_skybox`, used as a regular texture | 4096x2048 | standard size |
+
 ## KTX2 ingest: no upstream to match, and no change for PNG/JPEG
 
 The legacy converter never decoded KTX2 (`KHR_texture_basisu`), so a UASTC KTX2 texture has no
