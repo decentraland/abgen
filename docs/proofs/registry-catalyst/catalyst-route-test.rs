@@ -100,6 +100,39 @@ async fn published_registry_cutover() {
         println!("{path} -> 200 with both published versions");
     }
 
+    let mut batch: Vec<_> = (0..1000).map(|i| format!("{i},1000")).collect();
+    batch[0] = fixtures[0]["pointer"].as_str().unwrap().into();
+    batch.push(fixtures[1]["pointer"].as_str().unwrap().into());
+    let (status, rows) = call_json(&app, "POST", active, Some(json!({"pointers": batch}))).await;
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for case in &fixtures {
+        assert!(rows.iter().any(|row| row["id"] == case["id"]));
+    }
+    println!("1,001 ordinary selectors resolve across Catalyst's content batch limit");
+
+    let grid: Vec<_> = (-150..=150)
+        .flat_map(|x| (-150..=150).map(move |y| format!("{x},{y}")))
+        .collect();
+    let (status, rows) = call_json(
+        &app,
+        "POST",
+        &format!("{active}?world_name=test.dcl.eth"),
+        Some(json!({"pointers": grid})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 17, "{rows:?}");
+    assert!(
+        rows.iter()
+            .all(|row| row["versions"]["assets"]["windows"]["version"] == "v1020")
+    );
+    println!(
+        "90,601 world selectors reach the real worlds resolver and return its 17 published scenes"
+    );
+
     node.state
         .content
         .denylist
@@ -140,4 +173,27 @@ async fn published_registry_cutover() {
     let (status, _, _) = call(&app, "GET", &wrong, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     println!("Wrong version key still returns 404 with fallback removed");
+
+    // This real org-only pointer is outside the local content fixture.
+    let org_only = json!({"pointers":["-105,-12"]});
+    for endpoint in ["active", "versions"] {
+        let path = format!("/asset-bundle-registry/entities/{endpoint}");
+        let (status, rows) = call_json(&app, "POST", &path, Some(org_only.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{rows}");
+        assert_eq!(rows, json!([]));
+    }
+    let path =
+        "/ab-cdn/manifest/bafkreic3vcmajgnnfhnftqdscrqdoclndfry5nbibo74m4wcyg2bkppqky_windows.json";
+    let (status, _, _) = call(&app, "GET", path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, rows) = call_json(
+        &app,
+        "POST",
+        &format!("{active}?world_name=upstream-only.dcl.eth"),
+        Some(json!({"pointers":[fixtures[0]["pointer"]]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    assert_eq!(rows, json!([]));
+    println!("The org-only pointer, world and bundle manifest stay absent");
 }

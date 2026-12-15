@@ -17,6 +17,7 @@ use crate::resolver::PLATFORMS;
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const BATCH_TIMEOUT: Duration = Duration::from_secs(10);
+const MANIFEST_LOOKUPS: usize = 16;
 
 type ManifestKey = (String, &'static str);
 
@@ -59,7 +60,7 @@ impl PublishedRegistry {
                 .max_redirects(0)
                 .build()
                 .into(),
-            slots: Arc::new(Semaphore::new(16)),
+            slots: Arc::new(Semaphore::new(MANIFEST_LOOKUPS)),
             cache: Cache::builder()
                 .max_capacity(100_000)
                 .time_to_live(Duration::from_secs(30))
@@ -71,24 +72,27 @@ impl PublishedRegistry {
         &self,
         entities: impl Iterator<Item = &'a str>,
     ) -> Result<HashMap<String, AbRecordJson>> {
-        let mut lookups = JoinSet::new();
         let entities: HashSet<_> = entities
             .filter(|id| !id.is_empty() && id.bytes().all(|ch| ch.is_ascii_alphanumeric()))
             .collect();
-        for id in entities {
-            for &(_, platform) in PLATFORMS {
-                let registry = self.clone();
-                let key = (id.to_string(), platform);
-                lookups.spawn(async move {
-                    let result = registry.lookup(&key).await?;
-                    Ok::<_, anyhow::Error>((key, result))
-                });
-            }
-        }
-
+        let mut keys = entities
+            .into_iter()
+            .flat_map(|id| (0..PLATFORMS.len()).map(move |index| (id, PLATFORMS[index].1)));
+        let mut lookups = JoinSet::new();
         let mut versions = HashMap::<String, Map<String, serde_json::Value>>::new();
         tokio::time::timeout(BATCH_TIMEOUT, async {
-            while let Some(record) = lookups.join_next().await {
+            loop {
+                for (id, platform) in keys.by_ref().take(MANIFEST_LOOKUPS - lookups.len()) {
+                    let key = (id.to_owned(), platform);
+                    let registry = self.clone();
+                    lookups.spawn(async move {
+                        let result = registry.lookup(&key).await?;
+                        Ok::<_, anyhow::Error>((key, result))
+                    });
+                }
+                let Some(record) = lookups.join_next().await else {
+                    break;
+                };
                 let ((id, platform), version) = record??;
                 if let Some(bundle) = version {
                     versions.entry(id).or_default().insert(

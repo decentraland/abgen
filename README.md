@@ -145,7 +145,10 @@ Successful manifests supply their own platform version and build date. Missing
 and failed manifests leave that platform pending. An origin error or invalid
 manifest returns HTTP 502. Available and missing versions are cached for 30
 seconds. This mode serves already-published builds and skips the eager build
-trigger for these Registry requests.
+trigger for these Registry requests. It accepts up to 90,601 pointers, the
+largest world parcel grid sent by Unity. The resolver batches HTTP content
+requests, and manifest lookups run with bounded concurrency. World queries
+require an explicit `ABGEN_WORLDS_CONTENT_URL`.
 
 ### S3 space cache (read-through + write-back)
 Enabled when `ABGEN_S3_BUCKET` is non-empty (or `ABGEN_USE_SPACE=1`):

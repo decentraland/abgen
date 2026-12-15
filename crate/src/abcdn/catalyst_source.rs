@@ -8,6 +8,8 @@ use dcl_contents::registry::{async_trait, EntitySource};
 use dcl_contents::types::{ActiveEntity, ContentFile};
 
 const PROXY_TIMEOUT_SECS: u64 = 10;
+// Catalyst caps each /content/entities/active selector array at 1,000.
+const MAX_CONTENT_SELECTORS: usize = 1_000;
 
 #[derive(Clone)]
 pub struct CatalystEntitySource {
@@ -51,37 +53,36 @@ impl CatalystEntitySource {
         Ok(arr.iter().filter_map(parse_active_entity).collect())
     }
 
-    fn fetch_union(&self, queries: &[String]) -> Result<Vec<ActiveEntity>, ApiError> {
+    fn fetch_batch(&self, queries: &[String]) -> Result<Vec<ActiveEntity>, ApiError> {
         let lowered: Vec<String> = queries.iter().map(|q| q.to_lowercase()).collect();
         let by_pointer = self.post_active(serde_json::json!({ "pointers": lowered }))?;
         let by_id = self.post_active(serde_json::json!({ "ids": queries }))?;
-
-        let mut by_entity: HashMap<String, ActiveEntity> = HashMap::new();
-        for ent in by_pointer.into_iter().chain(by_id) {
-            match by_entity.entry(ent.entity_id.clone()) {
-                Entry::Occupied(mut cur) => {
-                    if ent.timestamp > cur.get().timestamp {
-                        cur.insert(ent);
-                    }
-                }
-                Entry::Vacant(slot) => {
-                    slot.insert(ent);
-                }
-            }
-        }
-        Ok(by_entity.into_values().collect())
+        Ok(by_pointer.into_iter().chain(by_id).collect())
     }
 }
 
 #[async_trait]
 impl EntitySource for CatalystEntitySource {
     async fn resolve_pointers(&self, pointers: &[String]) -> Result<Vec<ActiveEntity>, ApiError> {
-        if pointers.is_empty() {
-            return Ok(Vec::new());
+        let mut by_entity: HashMap<String, ActiveEntity> = HashMap::new();
+        for chunk in pointers.chunks(MAX_CONTENT_SELECTORS) {
+            let src = self.clone();
+            let queries = chunk.to_vec();
+            let entities = run_blocking(move || src.fetch_batch(&queries)).await?;
+            for entity in entities {
+                match by_entity.entry(entity.entity_id.clone()) {
+                    Entry::Occupied(mut current) => {
+                        if entity.timestamp > current.get().timestamp {
+                            current.insert(entity);
+                        }
+                    }
+                    Entry::Vacant(slot) => {
+                        slot.insert(entity);
+                    }
+                }
+            }
         }
-        let src = self.clone();
-        let queries = pointers.to_vec();
-        run_blocking(move || src.fetch_union(&queries)).await
+        Ok(by_entity.into_values().collect())
     }
 
     async fn resolve_profiles(&self, addresses: &[String]) -> Result<Vec<ActiveEntity>, ApiError> {
@@ -139,7 +140,7 @@ fn upstream(url: &str, detail: impl std::fmt::Display) -> ApiError {
     ApiError::upstream(format!("{url}: {detail}"))
 }
 
-fn world_not_found(e: &anyhow::Error) -> bool {
+pub(super) fn world_not_found(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         matches!(
             c.downcast_ref::<ureq::Error>(),

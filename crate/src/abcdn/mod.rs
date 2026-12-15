@@ -38,6 +38,14 @@ pub async fn build_state(cfg: &Config) -> Result<AppState> {
     } else {
         None
     };
+    let worlds_content_url = if cfg.registry_from_manifests {
+        let configured = std::env::var(crate::worlds::WORLDS_CONTENT_FALLBACK_ENV).ok();
+        configured
+            .as_deref()
+            .and_then(|url| crate::worlds::parse_content_fallback(Some(url)))
+    } else {
+        crate::worlds::content_fallback_from_env()
+    };
     let out_root = PathBuf::from(&cfg.abgen_out_root);
 
     tracing::info!(
@@ -178,7 +186,7 @@ pub async fn build_state(cfg: &Config) -> Result<AppState> {
             tracing::info!(catalyst = %cfg.content_url, "registry routes: catalyst proxy");
             Arc::new(catalyst_source::CatalystEntitySource::new(
                 &cfg.content_url,
-                crate::worlds::content_fallback_from_env(),
+                worlds_content_url.clone(),
             ))
         }
     };
@@ -346,7 +354,7 @@ pub async fn build_state(cfg: &Config) -> Result<AppState> {
         lod_jit,
         index_build,
     )
-    .with_worlds_content_url(crate::worlds::content_fallback_from_env())
+    .with_worlds_content_url(worlds_content_url)
     .with_jit(jit_root, jit_cache, roots_distinct)
     .with_dev_lanes(cfg.jit_content_digest, cfg.upstream_ab_cdn.clone())
     .with_upstream_ab_registry(cfg.upstream_ab_registry.clone())

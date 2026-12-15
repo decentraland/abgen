@@ -43,14 +43,18 @@ The replay checks the network boundary, HTTP status codes, Registry versions and
 build dates, full bytes for one asset per manifest, the warm Catalyst cache, and
 the number of origin requests. It also exercises a missing manifest, a failed
 conversion, a temporarily unavailable manifest and Catalyst’s active-entity
-denylist. The unreachable-legacy control demonstrates why leaving a failing
+denylist. It submits 1,001 ordinary pointers to a fixture enforcing the real
+Content API's 1,000-selector limit. A 90,601-pointer world request exercises
+the worlds resolver against 17 CID-verified local scenes. The proof checks
+that the org-only pointer -105,-12 stays absent and its manifest returns 404
+while the retired origin can serve that manifest. The unreachable-legacy control demonstrates why leaving a failing
 primary source configured can block a working result origin.
 
 ## Local cutover settings
 
 For the abgen process, point at the local Catalyst content URL and the published
-bundle prefix. Supply the node’s local worlds content URL if Registry world lookups
-are in scope.
+bundle prefix. Set `ABGEN_WORLDS_CONTENT_URL` to the node's local worlds
+content URL to serve requests that include `world_name`.
 
 ```dotenv
 ABGEN_CATALYST_URL=http://127.0.0.1:5141/content
@@ -72,4 +76,5 @@ ABGEN_UPSTREAM_AB_CDN=
 The evidence covers the two POST lookup routes and Catalyst’s read-through
 file route. A broader rollout needs a catalogue and world bootstrap check,
 the signed status paths, and a fresh converter publication observed through
-the node. The native 200-pointer request limit remains in effect.
+the node. The world replay verifies the request envelope with 17 scenes. A large
+number of distinct cold manifest reads still needs a deployment-scale load test.
