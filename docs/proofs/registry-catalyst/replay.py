@@ -87,6 +87,8 @@ def run(abgen, catalyst, fixture):
     objects[flaky] = (b'{"version":"v1010","exitCode":12,"files":["proof_windows","dcl"]}', "application/json")
 
     class Origin(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def log_message(self, *_):
             pass
 
@@ -122,7 +124,10 @@ def run(abgen, catalyst, fixture):
             rows = [doc for doc in docs if keys.intersection(set(doc["pointers"]) | {doc["id"]})]
             self.reply(200, json.dumps(rows).encode(), "application/json")
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server, tempfile.TemporaryDirectory() as scratch:
+    class FixtureServer(ThreadingHTTPServer):
+        request_queue_size = 32
+
+    with FixtureServer(("127.0.0.1", 0), Origin) as server, tempfile.TemporaryDirectory() as scratch:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         origin = f"http://127.0.0.1:{server.server_port}"
@@ -176,6 +181,7 @@ def run(abgen, catalyst, fixture):
                 print(json.dumps({"originRequests": dict(sorted(hits.items()))}, sort_keys=True), flush=True)
             except BaseException:
                 print(log_path.read_text(), flush=True)
+                print(json.dumps({"originRequests": dict(sorted(hits.items()))}, sort_keys=True), flush=True)
                 raise
             finally:
                 proc.terminate()
