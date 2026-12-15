@@ -211,6 +211,10 @@ pub struct AudioStat {
     pub variant_cid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variant_size: Option<u64>,
+    /// The encoded variant's size when the size gate dropped it (built here: a reused
+    /// `size-gate` record carries no size).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gated_size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<super::audio::NoAudioVariant>,
     /// The outcome came from the key's record (probe hit): nothing was fetched or encoded.
@@ -311,6 +315,11 @@ pub struct AudioSummary {
     pub variants: u64,
     pub variants_original_bytes: u64,
     pub variant_bytes: u64,
+    /// The clips the size gate dropped in this build (counted under `size-gate` in
+    /// `no_variant`, which also counts the reused ones): their bytes and the bytes of the
+    /// variants that were not kept.
+    pub size_gated_original_bytes: u64,
+    pub size_gated_variant_bytes: u64,
     /// No-variant reason -> count.
     pub no_variant: BTreeMap<String, u64>,
 }
@@ -510,6 +519,10 @@ impl BuildStats {
                     g.variant_bytes += n;
                 }
                 (None, r) => {
+                    if let Some(n) = a.gated_size {
+                        g.size_gated_original_bytes += a.original_size;
+                        g.size_gated_variant_bytes += n;
+                    }
                     let key = r
                         .and_then(|r| serde_json::to_value(r).ok())
                         .and_then(|v| v.as_str().map(str::to_string))

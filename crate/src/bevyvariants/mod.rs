@@ -36,6 +36,7 @@
 //!   Ogg Vorbis (`ogg-mono`). A clip that is already mono, does not decode, declares a sample rate
 //!   above `audio::AUDIO_MAX_RATE` or more than `audio::AUDIO_MAX_CHANNELS` channels, or is
 //!   longer than `audio::AUDIO_MAX_SECONDS` or `audio::AUDIO_MAX_FRAMES` gets no variant.
+//!   The variant is kept only when it is smaller than the clip (`size-gate` otherwise).
 //!   A `.wav` or `.flac` clip gets none: it decodes sample-exact and loops seamlessly, which
 //!   an Ogg Vorbis copy does not in the Explorer's decoder.
 //! - Nothing else gets a variant (scene code, lossless audio, video, source maps, unknown
@@ -71,7 +72,8 @@
 //! reads before doing any work: its output directory, then (the store-backed build) Redis and
 //! the store; a miss fetches and encodes. Records and
 //! variants are immutable within a generation: [`TEX_GEN`], [`MESH_GEN`], [`GLB_GEN`] and [`AUDIO_GEN`] are bumped by hand
-//! when an encoder's output bytes change (precision, level, size cap, codec), which moves
+//! when an encoder's output bytes change (precision, level, size cap, codec) or the set of
+//! originals that get a variant does (a size gate added or dropped), which moves
 //! every key of that class to a new prefix; the previous prefix is garbage and can be deleted
 //! whole. The manifest records the prefixes it was built from (`lanes`), and an entity whose
 //! manifest names an older prefix is rebuilt, re-encoding only the class that moved. An
@@ -140,7 +142,8 @@ pub const GLB_GEN: u32 = 4;
 /// Generation of the audio variants: the decoder, the channel mean, the Vorbis encoder and its
 /// settings (`audio::AUDIO_QUALITY`, `audio::AUDIO_STREAM_SERIAL`). Bump when any of them changes
 /// the output bytes, in particular when `symphonia` or `vorbis_rs` is updated.
-pub const AUDIO_GEN: u32 = 1;
+/// 2: a variant that is not smaller than its clip is not kept (`size-gate`).
+pub const AUDIO_GEN: u32 = 2;
 
 /// `"abgen <crate version>"`, stamped into every manifest.
 pub fn generator() -> String {
@@ -392,7 +395,7 @@ impl Record {
 /// supports, so a GLB lists its `glb` variant (BC textures) before its `glb-br` copy. The
 /// serialized bytes are a function of the variants alone. The class of a path is its prefix letter (`t` BC KTX2, `m`
 /// `glb-br`, `g` GLB, `a` mono Ogg Vorbis); the KTX2 header carries the BC format and size. `lanes` names
-/// the prefix each class was built from (`{"texture":"t4","mesh":"m2","glb":"g4"}`, plus `"audio":"a1"` when audio variants are on), read back by
+/// the prefix each class was built from (`{"texture":"t4","mesh":"m2","glb":"g4"}`, plus `"audio":"a2"` when audio variants are on), read back by
 /// [`Manifest::is_current`]. The full entry (CID, format, dimensions, size) of each variant
 /// is in its record.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
