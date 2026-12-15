@@ -30,7 +30,16 @@
 //!   sidecar is smaller than the original, and served with `Content-Encoding: br` to clients
 //!   that accept it. The CID is always of the plain bytes. A `.gltf` gets none (`not-glb`).
 //!   Standalone KTX2 variants are never Brotli'd.
-//! - Nothing else gets a variant (scene code, audio, video, source maps, unknown files).
+//! - Audio ([`audio`], the `a` class, off by default: `ABGEN_BEVY_AUDIO=1` or
+//!   `abgen-corpus --bevy-audio` turns it on): an `.mp3` or `.ogg` clip decoded gapless,
+//!   every frame averaged across its channels to one, at the source sample rate, and encoded as
+//!   Ogg Vorbis (`ogg-mono`). A clip that is already mono, does not decode, declares a sample rate
+//!   above `audio::AUDIO_MAX_RATE` or more than `audio::AUDIO_MAX_CHANNELS` channels, or is
+//!   longer than `audio::AUDIO_MAX_SECONDS` or `audio::AUDIO_MAX_FRAMES` gets no variant.
+//!   A `.wav` or `.flac` clip gets none: it decodes sample-exact and loops seamlessly, which
+//!   an Ogg Vorbis copy does not in the Explorer's decoder.
+//! - Nothing else gets a variant (scene code, lossless audio, video, source maps, unknown
+//!   files).
 //! - Outside the per-entity manifest: the Bevy copy of each scene's far LOD GLB ([`farlod`]),
 //!   written by the LOD lane beside the plain GLB under `LOD/lods-bevy/lods/`, with mips and
 //!   the unused-alpha rule.
@@ -49,6 +58,7 @@
 //!   in two scenes is two variants), with `_skybox` appended for a `*_skybox` image in a world,
 //!   which is capped to 4096x2048 instead of [`BEVY_TEXTURE_MAX`]. A non-default Zstandard level is part of the prefix (`t4z9`).
 //! - `glb-br` models: `bevy/m{MESH_GEN}/{sourceCid}`.
+//! - audio: `bevy/a{AUDIO_GEN}/{sourceCid}` (the clip's bytes are the only input).
 //! - GLB variants: `bevy/g{GLB_GEN}/{sourceCid}`, with the digest of the external
 //!   `.bin` buffers appended for a `.gltf` source (they are inlined, so they are an input;
 //!   image URIs are not).
@@ -60,7 +70,7 @@
 //! entity needs no model bytes to pick its textures' slots). The record is what a build
 //! reads before doing any work: its output directory, then (the store-backed build) Redis and
 //! the store; a miss fetches and encodes. Records and
-//! variants are immutable within a generation: [`TEX_GEN`], [`MESH_GEN`] and [`GLB_GEN`] are bumped by hand
+//! variants are immutable within a generation: [`TEX_GEN`], [`MESH_GEN`], [`GLB_GEN`] and [`AUDIO_GEN`] are bumped by hand
 //! when an encoder's output bytes change (precision, level, size cap, codec), which moves
 //! every key of that class to a new prefix; the previous prefix is garbage and can be deleted
 //! whole. The manifest records the prefixes it was built from (`lanes`), and an entity whose
@@ -76,6 +86,8 @@
 //! On-disk (and object-storage) layout mirrors the served routes: `bevy/manifest/{entity}.json`
 //! and `bevy/{prefix}/{name}` (plus `{name}.br` and `{name}.json` beside it, never routed).
 
+#[cfg(feature = "bevy-variants")]
+pub mod audio;
 #[cfg(feature = "bevy-variants")]
 mod build;
 #[cfg(all(feature = "bevy-variants", not(target_arch = "wasm32")))]
@@ -125,6 +137,10 @@ pub const MESH_GEN: u32 = 2;
 /// 4: no size gate on embedded images (as for textures from `TEX_GEN` 4); a GLB with an
 /// embedded KTX2 that does not transcode gets no variant; `.br` sidecars.
 pub const GLB_GEN: u32 = 4;
+/// Generation of the audio variants: the decoder, the channel mean, the Vorbis encoder and its
+/// settings (`audio::AUDIO_QUALITY`, `audio::AUDIO_STREAM_SERIAL`). Bump when any of them changes
+/// the output bytes, in particular when `symphonia` or `vorbis_rs` is updated.
+pub const AUDIO_GEN: u32 = 1;
 
 /// `"abgen <crate version>"`, stamped into every manifest.
 pub fn generator() -> String {
@@ -147,6 +163,8 @@ pub enum Class {
     Mesh,
     /// `g{GLB_GEN}` (same suffix rule as textures: the KTX2 inside follow it).
     Glb,
+    /// `a{AUDIO_GEN}` (no Zstandard suffix, like [`Class::Mesh`]: no KTX2 inside).
+    Audio,
 }
 
 impl Class {
@@ -156,6 +174,7 @@ impl Class {
             Class::Texture => "texture",
             Class::Mesh => "mesh",
             Class::Glb => "glb",
+            Class::Audio => "audio",
         }
     }
 
@@ -173,6 +192,7 @@ impl Class {
             Class::Texture => format!("t{TEX_GEN}{z}{e}"),
             Class::Mesh => format!("m{MESH_GEN}{e}"),
             Class::Glb => format!("g{GLB_GEN}{z}{e}"),
+            Class::Audio => format!("a{AUDIO_GEN}{e}"),
         }
     }
 }
@@ -208,11 +228,11 @@ fn parse_epoch(v: &str) -> Option<Option<u32>> {
     v.parse::<u32>().ok().filter(|n| *n <= EPOCH_MAX).map(Some)
 }
 
-/// A lane prefix as the routes take it: `t`, `m` or `g`, a generation, then optionally `z`
+/// A lane prefix as the routes take it: `t`, `m`, `g` or `a`, a generation, then optionally `z`
 /// and a level, then optionally `e` and an epoch. Never `manifest`.
 pub fn is_prefix(s: &str) -> bool {
     let b = s.as_bytes();
-    if b.len() < 2 || b.len() > 16 || !matches!(b[0], b't' | b'm' | b'g') {
+    if b.len() < 2 || b.len() > 16 || !matches!(b[0], b't' | b'm' | b'g' | b'a') {
         return false;
     }
     let digits = |d: &str| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit());
@@ -316,9 +336,9 @@ pub struct VariantEntry {
     pub path: String,
     /// CIDv1 raw sha256 of the bytes at `path`, for the client's check.
     pub cid: String,
-    /// `"texture"` or `"model"`.
+    /// `"texture"`, `"model"` or `"audio"`.
     pub kind: String,
-    /// `"ktx2-bc7"`, `"ktx2-bc1"`, `"ktx2-bc5"`, `"glb-br"` or `"glb"`.
+    /// `"ktx2-bc7"`, `"ktx2-bc1"`, `"ktx2-bc5"`, `"glb-br"`, `"glb"` or `"ogg-mono"`.
     pub format: String,
     /// Texture variants only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -368,11 +388,11 @@ impl Record {
 
 /// The per-entity manifest (`v: 3`): what the client needs and nothing else. `files` maps
 /// each original content CID to the paths of its variants (one per class, so at most one
-/// texture, one `glb-br` and one `glb`), in order of preference: a client loads the first it
+/// texture, one `glb-br`, one `glb` and one `ogg-mono`), in order of preference: a client loads the first it
 /// supports, so a GLB lists its `glb` variant (BC textures) before its `glb-br` copy. The
 /// serialized bytes are a function of the variants alone. The class of a path is its prefix letter (`t` BC KTX2, `m`
-/// `glb-br`, `g` GLB); the KTX2 header carries the BC format and size. `lanes` names
-/// the prefix each class was built from (`{"texture":"t4","mesh":"m2","glb":"g4"}`), read back by
+/// `glb-br`, `g` GLB, `a` mono Ogg Vorbis); the KTX2 header carries the BC format and size. `lanes` names
+/// the prefix each class was built from (`{"texture":"t4","mesh":"m2","glb":"g4"}`, plus `"audio":"a1"` when audio variants are on), read back by
 /// [`Manifest::is_current`]. The full entry (CID, format, dimensions, size) of each variant
 /// is in its record.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -590,7 +610,8 @@ impl crate::live::Proxy {
             originals: out.entries.len(),
             reused: out.stats.reused_textures
                 + out.stats.reused_models
-                + out.stats.glb_variants.reused,
+                + out.stats.glb_variants.reused
+                + out.stats.reused_audio,
             built: out.stats.unique_variants,
             incomplete: out.incomplete.len(),
         };

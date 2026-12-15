@@ -1,0 +1,41 @@
+{
+  "registry": "https://crates.io",
+  "package": "symphonia-codec-vorbis",
+  "version": "0.5.5",
+  "crate_sha256": "f025837c309cd69ffef572750b4a2257b59552c5399a5e49707cc5b1b85d1c73",
+  "repository": "https://github.com/pdeljanov/Symphonia",
+  "revision": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+  "path_in_vcs": "symphonia-codec-vorbis",
+  "license": {
+    "spdx": "MPL-2.0",
+    "path": null,
+    "note": "The published crate carries no licence file. Every source file names the Mozilla Public License 2.0 and https://mozilla.org/MPL/2.0/ in its header, and the changed files carry a notice of modification below it."
+  },
+  "normalization": "Exact bytes of the published crates.io package (the .crate whose SHA256 is crate_sha256, as abgen's Cargo.lock recorded it before this copy replaced it), with the listed patches applied. Repository .gitattributes disables newline conversion for this subtree. SHA256 manifests are UTF-8 with LF lines and lexicographically sorted package-relative paths. No Cargo cache marker is imported. rustfmt.toml, verify.py and patches/ are abgen's additions; rustfmt.toml turns formatting off for this subtree.",
+  "manifests": {
+    "upstream-files.sha256": "8cc50b1e174397f1c317d9b40ff5290adb040c4bc0b53be3cc69525eaa754149",
+    "checksums.sha256": "d4a2adca34d5a9c9f3dd12d2bc7a50f931fa8f446e91be52cc3a6269b8cdedc9"
+  },
+  "patches": [
+    {
+      "path": "patches/0001-bound-codebook-sizes.patch",
+      "sha256": "9307c6de8b5214666bdbf1fcfa7ea9c07f4f678669fdde64ab2ef8c0ed3e7e46",
+      "changes": [
+        "Bound the codebooks of one setup header before allocating for them: at most 2^17 entries, 2^20 unpacked lookup values and 2^14 decode table blocks over all codebooks (the block count is computed from the codewords before the table is built); a header over any limit is a decode error",
+        "Refuse a codebook of no dimensions as a decode error",
+        "Notice of modification below the licence header of each changed file"
+      ]
+    },
+    {
+      "path": "patches/0002-allow-newer-clippy-lints.patch",
+      "sha256": "9e93d8a8e77df2d4438102bccad4647c1b6c31353f6ae16b191a134754a37981",
+      "changes": [
+        "Allow two lints that abgen's clippy run, which covers this copy and its tests and is newer than upstream's, reports on the published code: clippy::explicit_counter_loop crate-wide, beside the lints upstream already allows, and clippy::never_loop on one test; no code change"
+      ]
+    }
+  ],
+  "omitted": {
+    "reason": "Nothing is omitted.",
+    "paths": []
+  }
+}

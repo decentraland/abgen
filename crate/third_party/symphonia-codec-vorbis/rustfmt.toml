@@ -1,0 +1,2 @@
+# Vendored bytes are pinned by checksums.sha256: never reformatted.
+disable_all_formatting = true

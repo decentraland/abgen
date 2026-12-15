@@ -56,6 +56,32 @@ against the published digests. The test fixtures `crate/testdata/uastc_8.ktx2` a
 `uastc_6.ktx2` (8x8 and 6x6 UASTC gradients, `basisu -uastc -ktx2`) come from the same dcl-one
 change.
 
+The Bevy lane's audio variants (`crate/src/bevyvariants/audio.rs`, feature `bevy-variants`) use two
+crates.io dependencies, pinned to exact versions and not vendored in-tree (variant bytes are CIDs, so
+a version change is an `AUDIO_GEN` bump): **symphonia** 0.5.5 and its codec crates (pure-Rust
+MP3/Ogg Vorbis/WAV/PCM decoder, MPL-2.0) and **vorbis_rs** 0.5.6 (Ogg Vorbis encoder, BSD-3-Clause)
+with its `aotuv_lancer_vorbis_sys` 0.1.6 and `ogg_next_sys` 0.1.5 crates, which build the libvorbis
+(aoTuV and Lancer patchsets) and libogg C sources they carry (BSD-3-Clause, Xiph.Org and aoTuV
+copyright notices). Licences are as declared in each published crate's `Cargo.toml` and `COPYING`.
+
+One of symphonia's codec crates is vendored the way basisu is: `crate/third_party/symphonia-codec-vorbis/`
+holds **symphonia-codec-vorbis** 0.5.5 (MPL-2.0) byte-for-byte as published (crate sha256 and
+upstream revision in its `upstream.lock.json`, every imported file's digest in
+`upstream-files.sha256`), with two patches applied. The first bounds the codebooks of a Vorbis setup
+header in total entries (2^17), total lookup values (2^20) and total decode table blocks (2^14, about
+32 MiB of tables) before anything is allocated for them, since those counts follow from header fields
+of a few bytes, and it refuses a codebook of no dimensions. The limits are several times what
+libvorbis writes at any quality, channel count and rate. The second allows two lints that
+abgen's clippy run, which covers this copy and its tests and is newer than upstream's, reports on the
+published code (`clippy::explicit_counter_loop` crate-wide, `clippy::never_loop` on one test); it
+changes no code. The changed files carry a notice of modification below
+their licence header; the published crate has no licence file of its own. symphonia's `vorbis`
+feature is off, so this copy is the only Vorbis decoder in the build, and
+`bevyvariants::audio::codecs` registers it. `checksums.sha256` pins every shipped file, and
+`python3 crate/third_party/symphonia-codec-vorbis/verify.py` checks them and replays the patches
+offline against the published digests. A `rustfmt.toml` in the directory keeps `cargo fmt` from
+rewriting the pinned bytes.
+
 ## Content hashing
 
 `crate/src/content_hash.rs` recomputes the CID of fetched content (UnixFS CIDv0, raw-leaf and
