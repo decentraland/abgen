@@ -136,7 +136,9 @@ brotli = { version = "8.0", default-features = false, features = ["std"] }
 # (the published 0.5.5 with a bound on what a setup header's codebooks may allocate,
 # PROVENANCE.md), registered by `bevyvariants::audio::codecs`. Turning the feature on would put
 # the unbounded decoder back in the build.
-symphonia = { version = "=0.5.5", optional = true, default-features = false, features = ["mp3", "ogg", "wav", "pcm", "flac"] }
+# `wav` and `pcm` are not inputs of the lane (it takes `.mp3` and `.ogg`): the decode probes the
+# container, and the unit tests build their clips as WAV.
+symphonia = { version = "=0.5.5", optional = true, default-features = false, features = ["mp3", "ogg", "wav", "pcm"] }
 symphonia-codec-vorbis = { path = "third_party/symphonia-codec-vorbis", version = "=0.5.5", optional = true }
 vorbis_rs = { version = "=0.5.6", optional = true, default-features = false }
 chrono = { version = "0.4", optional = true }

@@ -479,8 +479,8 @@ release, never on the machine or thread count; a new libzstd release is a `TEX_G
   read-through miss the edge fetches the sidecar beside the variant when the client accepts `br`.
 - audio (format `ogg-mono`, class `a`, generation 1), **off by default** (`ABGEN_BEVY_AUDIO=1`
   on the server and the lambda, `--bevy-audio` / `--bevy-no-audio` on `abgen-corpus`): every
-  `.mp3`, `.ogg`, `.wav` or `.flac` file (extension matched case-insensitively) is decoded
-  (symphonia, pure Rust), each frame is averaged across its channels to one (`(l + r) / 2` for
+  `.mp3` or `.ogg` file (extension matched case-insensitively) is decoded gapless (symphonia,
+  pure Rust; the encoder delay and padding the source's container records are trimmed), each frame is averaged across its channels to one (`(l + r) / 2` for
   stereo) at the source sample rate, with no resampling, and encoded as Ogg Vorbis (libvorbis
   through `vorbis_rs`; VBR quality 0.3, fixed stream serial 0, so the bytes depend on the clip
   alone). The variant is named by the source CID, has no `.br` sidecar and is listed with
@@ -491,6 +491,9 @@ release, never on the machine or thread count; a new libzstd release is a `TEX_G
   192 kHz or more than 8 channels), `too-long` (over 600 seconds at the declared rate, or over
   28,800,000 frames whatever the rate, which bounds the decode memory: 4 bytes a frame of mono
   `f32`) and `error` (the encoder refuses the clip or fails on it).
+  A `.wav` or `.flac` file gets no variant and no record: a lossless original decodes
+  sample-exact and loops seamlessly, while the Explorer's decoder returns the tail padding of an
+  Ogg Vorbis stream, so lossless clips keep their originals.
   A clip is untrusted input: the Vorbis decoder is a vendored copy of `symphonia-codec-vorbis`
   that bounds what a setup header's codebooks may allocate, and every sample handed to the
   encoder is finite and within four times full scale (a sample that is not finite is silence).

@@ -31,12 +31,15 @@
 //!   that accept it. The CID is always of the plain bytes. A `.gltf` gets none (`not-glb`).
 //!   Standalone KTX2 variants are never Brotli'd.
 //! - Audio ([`audio`], the `a` class, off by default: `ABGEN_BEVY_AUDIO=1` or
-//!   `abgen-corpus --bevy-audio` turns it on): an `.mp3`, `.ogg`, `.wav` or `.flac` clip decoded,
+//!   `abgen-corpus --bevy-audio` turns it on): an `.mp3` or `.ogg` clip decoded gapless,
 //!   every frame averaged across its channels to one, at the source sample rate, and encoded as
 //!   Ogg Vorbis (`ogg-mono`). A clip that is already mono, does not decode, declares a sample rate
 //!   above `audio::AUDIO_MAX_RATE` or more than `audio::AUDIO_MAX_CHANNELS` channels, or is
 //!   longer than `audio::AUDIO_MAX_SECONDS` or `audio::AUDIO_MAX_FRAMES` gets no variant.
-//! - Nothing else gets a variant (scene code, video, source maps, unknown files).
+//!   A `.wav` or `.flac` clip gets none: it decodes sample-exact and loops seamlessly, which
+//!   an Ogg Vorbis copy does not in the Explorer's decoder.
+//! - Nothing else gets a variant (scene code, lossless audio, video, source maps, unknown
+//!   files).
 //! - Outside the per-entity manifest: the Bevy copy of each scene's far LOD GLB ([`farlod`]),
 //!   written by the LOD lane beside the plain GLB under `LOD/lods-bevy/lods/`, with mips and
 //!   the unused-alpha rule.

@@ -4,7 +4,14 @@
 //! depend on the clip alone). The web Explorer plays every clip as one channel, so there the
 //! second channel of a stereo clip is download and decode work it never uses.
 //!
-//! Inputs are `.mp3`, `.ogg`, `.wav` and `.flac` content files. A clip that is already mono,
+//! Inputs are `.mp3` and `.ogg` content files (the build picks them by extension; the decode
+//! itself probes the container). `.wav` and `.flac` clips get no variant: a lossless original
+//! decodes sample-exact and loops seamlessly, while the Explorer's decoder returns the tail
+//! padding of an Ogg Vorbis stream, so a variant would put a gap in a seamless loop. The source
+//! is decoded gapless: the encoder delay and padding its container records (the end granule of
+//! an Ogg stream, the LAME tag of an MP3) are trimmed, not carried into the variant.
+//!
+//! A clip that is already mono,
 //! does not decode, declares a sample rate above [`AUDIO_MAX_RATE`] or more than
 //! [`AUDIO_MAX_CHANNELS`] channels, or is longer than [`AUDIO_MAX_SECONDS`] or
 //! [`AUDIO_MAX_FRAMES`] gets no variant ([`NoAudioVariant`]). Decoding is symphonia (pure Rust), encoding is libvorbis through
@@ -110,7 +117,7 @@ impl Limits {
     }
 }
 
-/// The decoders a clip may use: MP3, FLAC and PCM from symphonia, and Vorbis from the vendored
+/// The decoders a clip may use: MP3 and PCM from symphonia, and Vorbis from the vendored
 /// `symphonia-codec-vorbis`, which bounds what a setup header's codebooks may allocate.
 /// symphonia's own `vorbis` feature is off, so the published Vorbis decoder is not in the build.
 fn codecs() -> &'static CodecRegistry {
@@ -118,7 +125,6 @@ fn codecs() -> &'static CodecRegistry {
     CODECS.get_or_init(|| {
         let mut r = CodecRegistry::new();
         r.register_all::<symphonia::default::codecs::MpaDecoder>();
-        r.register_all::<symphonia::default::codecs::FlacDecoder>();
         r.register_all::<symphonia::default::codecs::PcmDecoder>();
         r.register_all::<symphonia_codec_vorbis::VorbisDecoder>();
         r
@@ -170,7 +176,12 @@ fn decode(bytes: &[u8], reject_mono: bool, limits: Limits) -> Result<Decoded, No
         .format(
             &Hint::new(),
             mss,
-            &FormatOptions::default(),
+            // Gapless: the readers mark the delay and padding frames of each packet and
+            // the MP3 and Vorbis decoders drop them from the buffers they return.
+            &FormatOptions {
+                enable_gapless: true,
+                ..FormatOptions::default()
+            },
             &MetadataOptions::default(),
         )
         .map_err(|_| Undecodable)?
@@ -373,13 +384,13 @@ mod tests {
         let wav = sine_wav(2, 48_000, 0.5);
         let ogg = mono_ogg(&wav).unwrap();
         assert_eq!(&ogg[..4], b"OggS");
-        let (channels, rate, frames) = decode_info(&ogg).unwrap();
-        assert_eq!((channels, rate), (1, 48_000));
-        let want = 24_000f64;
-        assert!(
-            (frames as f64 - want).abs() <= want * 0.05,
-            "{frames} frames, expected about {want}"
-        );
+        // Decoded gapless, the variant has the source's frame count exactly: the encoder's
+        // tail padding is past the stream's end granule.
+        assert_eq!(decode_info(&ogg).unwrap(), (1, 48_000, 24_000));
+        for (rate, seconds, frames) in [(22_050, 0.3, 6_615), (44_100, 0.1, 4_410)] {
+            let ogg = mono_ogg(&sine_wav(2, rate, seconds)).unwrap();
+            assert_eq!(decode_info(&ogg).unwrap(), (1, rate, frames));
+        }
         // Fixed serial and settings: the same clip is the same bytes.
         assert_eq!(mono_ogg(&wav).unwrap(), ogg);
     }
@@ -450,7 +461,6 @@ mod tests {
         assert!(mono_ogg(&sine_wav(2, AUDIO_MAX_RATE, 0.01)).is_ok());
     }
 
-    const STEREO_FLAC: &[u8] = include_bytes!("../../testdata/audio/stereo.flac");
     const STEREO_MP3: &[u8] = include_bytes!("../../testdata/audio/stereo.mp3");
     const STEREO_OGG: &[u8] = include_bytes!("../../testdata/audio/stereo.ogg");
     /// Frames of the clip the fixtures were encoded from: 0.25 s at 22,050 Hz, 440 Hz on the
@@ -458,43 +468,40 @@ mod tests {
     const FIXTURE_FRAMES: usize = 5513;
 
     #[test]
-    fn flac_mp3_and_ogg_clips_become_one_channel() {
-        for (name, clip) in [
-            ("flac", STEREO_FLAC),
-            ("mp3", STEREO_MP3),
-            ("ogg", STEREO_OGG),
-        ] {
+    fn mp3_and_ogg_clips_become_one_channel() {
+        for (name, clip) in [("mp3", STEREO_MP3), ("ogg", STEREO_OGG)] {
             let (channels, rate, frames) = decode_info(clip).unwrap();
             assert_eq!((channels, rate), (2, 22_050), "{name}");
-            // The lossy codecs pad the clip to whole codec frames.
+            // At most the source's frames plus whatever delay and padding its container does
+            // not record.
             assert!(
                 (FIXTURE_FRAMES..FIXTURE_FRAMES + 4096).contains(&frames),
                 "{name}: {frames} frames"
             );
             let ogg = mono_ogg(clip).unwrap();
             assert_eq!(&ogg[..4], b"OggS", "{name}");
-            let (channels, rate, out_frames) = decode_info(&ogg).unwrap();
-            assert_eq!((channels, rate), (1, 22_050), "{name}");
-            assert!(
-                (out_frames as f64 - frames as f64).abs() <= frames as f64 * 0.05,
-                "{name}: {out_frames} frames from {frames}"
-            );
+            assert_eq!(decode_info(&ogg).unwrap(), (1, 22_050, frames), "{name}");
         }
     }
 
     #[test]
     fn two_different_channels_are_averaged() {
-        let d = decode(STEREO_FLAC, true, Limits::DEFAULT).unwrap();
+        // 440 Hz on the left and 880 Hz on the right, as a float WAV (stored as they are).
+        let tau = std::f32::consts::TAU;
+        let side = |i: usize, hz: f32| 0.125 * (tau * hz * i as f32 / 22_050.0).sin();
+        let mut samples = Vec::new();
+        for i in 0..5_513usize {
+            samples.extend_from_slice(&[side(i, 440.0), side(i, 880.0)]);
+        }
+        let d = decode(&float_wav(2, 22_050, &samples), true, Limits::DEFAULT).unwrap();
         assert_eq!(
             (d.channels, d.sample_rate, d.mono.len()),
-            (2, 22_050, FIXTURE_FRAMES)
+            (2, 22_050, 5_513)
         );
         for i in [100usize, 1000, 5000] {
-            let t = i as f32 / 22_050.0;
-            let tau = std::f32::consts::TAU;
-            let want = 0.125 * ((tau * 440.0 * t).sin() + (tau * 880.0 * t).sin()) / 2.0;
+            let want = (side(i, 440.0) + side(i, 880.0)) / 2.0;
             assert!(
-                (d.mono[i] - want).abs() < 1e-3,
+                (d.mono[i] - want).abs() < 1e-6,
                 "frame {i}: {} vs {want}",
                 d.mono[i]
             );

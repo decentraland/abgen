@@ -42,8 +42,8 @@ pub struct BuildOptions {
     /// Operator epoch (`ABGEN_BEVY_EPOCH`, unset by default): appended to every prefix as
     /// `e{N}`, so setting or changing it starts every class over without a release.
     pub epoch: Option<u32>,
-    /// Audio variants (the `a` class, [`super::audio`]): each `.mp3`, `.ogg`, `.wav` or `.flac`
-    /// clip as one-channel Ogg Vorbis. Off by default (`ABGEN_BEVY_AUDIO=1` turns it on): a lane
+    /// Audio variants (the `a` class, [`super::audio`]): each `.mp3` or `.ogg` clip as
+    /// one-channel Ogg Vorbis (a `.wav` or `.flac` clip gets none). Off by default (`ABGEN_BEVY_AUDIO=1` turns it on): a lane
     /// in [`BuildOptions::lanes`] makes every stored manifest not current, so the lane stays
     /// opt-in until an operator schedules the rebuild it implies.
     pub audio: bool,
@@ -235,13 +235,12 @@ fn kind_of(file: &str) -> Option<Kind> {
         .any(|e| f.ends_with(e))
     {
         Some(Kind::Image)
-    } else if [".mp3", ".ogg", ".wav", ".flac"]
-        .iter()
-        .any(|e| f.ends_with(e))
-    {
+    } else if [".mp3", ".ogg"].iter().any(|e| f.ends_with(e)) {
+        // Lossy clips only: a `.wav` or `.flac` original decodes sample-exact and loops
+        // seamlessly, which an Ogg Vorbis copy does not in the Explorer's decoder.
         Some(Kind::Audio)
     } else {
-        // Scene code, source maps, video and everything unknown: no variant.
+        // Scene code, source maps, lossless audio, video and everything unknown: no variant.
         None
     }
 }

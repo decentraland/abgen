@@ -2241,13 +2241,20 @@ fn entity_build_adds_audio_variants_when_on() {
     blobs.insert("bafkstereo", stereo);
     blobs.insert("bafkmono", sine_wav(1, 22_050, 0.4));
     blobs.insert("bafkjunk", vec![0x5a; 64]);
+    blobs.insert("bafkwav", sine_wav(2, 22_050, 0.3));
+    blobs.insert("bafkflac", sine_wav(2, 22_050, 0.2));
     let scene = scene_of(
         "bafkentitya",
         &[
-            ("sounds/a.wav", "bafkstereo"),
+            // The build picks audio by extension and the decoder probes the container, so
+            // these clips are WAV bytes under the names of the lossy formats.
+            ("sounds/a.ogg", "bafkstereo"),
             // The extension is matched case-insensitively.
-            ("sounds/b.WAV", "bafkmono"),
+            ("sounds/b.MP3", "bafkmono"),
             ("sounds/c.mp3", "bafkjunk"),
+            // Lossless originals are not inputs, whatever they hold.
+            ("sounds/d.wav", "bafkwav"),
+            ("sounds/e.flac", "bafkflac"),
         ],
     );
     let fetches = std::sync::Mutex::new(Vec::<String>::new());
@@ -2317,6 +2324,18 @@ fn entity_build_adds_audio_variants_when_on() {
         let r = Record::parse(&std::fs::read(key_path(&out, &rk).unwrap()).unwrap()).unwrap();
         assert_eq!((r.variant, r.reason.as_deref()), (None, Some(reason)));
     }
+    // A `.wav` and a `.flac` file are not considered: never fetched, no variant, no record.
+    for hash in ["bafkwav", "bafkflac"] {
+        assert!(!built.entries.contains_key(hash));
+        assert!(!built.manifest.files.contains_key(hash));
+        assert!(!fetches.lock().unwrap().iter().any(|h| h == hash));
+        for key in [
+            format!("bevy/a1/{hash}"),
+            record_key(&format!("bevy/a1/{hash}")),
+        ] {
+            assert!(!key_path(&out, &key).unwrap().exists());
+        }
+    }
     assert!(manifest_path(&out, "bafkentitya").unwrap().is_file());
     let a = &built.stats.audio_variants;
     assert_eq!((a.considered, a.variants), (3, 1));
@@ -2355,7 +2374,7 @@ fn entity_build_adds_audio_variants_when_on() {
     let gone = build_entity_variants(&scene, &lane_missing, &out, opts).unwrap();
     assert_eq!(
         gone.incomplete,
-        vec!["sounds/a.wav", "sounds/b.WAV", "sounds/c.mp3"]
+        vec!["sounds/a.ogg", "sounds/b.MP3", "sounds/c.mp3"]
     );
     assert!(!manifest_path(&out, "bafkentitya").unwrap().exists());
     assert!(!out.join("bevy").join("a1").exists());
