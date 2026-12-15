@@ -1,0 +1,161 @@
+--- a/src/codebook.rs
++++ b/src/codebook.rs
+@@ -4,6 +4,10 @@
+ // This Source Code Form is subject to the terms of the Mozilla Public
+ // License, v. 2.0. If a copy of the MPL was not distributed with this
+ // file, You can obtain one at https://mozilla.org/MPL/2.0/.
++//
++// Modified for abgen (see patches/ in this directory): the codebooks of a setup header are
++// bounded in total entries, total lookup values and total decode table blocks before anything
++// is allocated for them, and a codebook of no dimensions is refused.
+ 
+ use symphonia_core::errors::{decode_error, Result};
+ use symphonia_core::io::{
+@@ -220,8 +224,91 @@
+     vq_vec: Option<Vec<f32>>,
+ }
+ 
++/// What the codebooks of one setup header may add up to. The counts come from header fields
++/// that cost a few bytes however large they are (24 bits of entries, 16 bits of dimensions,
++/// run-length coded codeword lengths), and every entry, lookup value and table block is
++/// allocated for, so each is checked before its allocation.
++///
++/// The limits are several times what libvorbis writes: over every quality from -1 to 10, one
++/// to eight channels and 8 to 192 kHz, its largest setup header has 19,413 entries, 85,928
++/// lookup values and 1,781 table blocks.
++pub struct CodebookBudget {
++    entries: u64,
++    lookup_values: u64,
++    table_blocks: u64,
++}
++
++impl CodebookBudget {
++    /// Most codebook entries in one setup header, over all its codebooks.
++    pub const MAX_ENTRIES: u64 = 1 << 17;
++    /// Most unpacked lookup values (entries times dimensions) in one setup header, over all
++    /// its codebooks: 4 MiB of `f32`.
++    pub const MAX_LOOKUP_VALUES: u64 = 1 << 20;
++    /// Most decode table blocks in one setup header, over all its codebooks. A block is up to
++    /// 256 table entries of 8 bytes, so this bounds the tables at 32 MiB. The block count
++    /// follows the codeword lengths, not the entry count: deep codewords under distinct
++    /// prefixes each need blocks of their own.
++    pub const MAX_TABLE_BLOCKS: u64 = 1 << 14;
++
++    pub fn new() -> Self {
++        CodebookBudget { entries: 0, lookup_values: 0, table_blocks: 0 }
++    }
++
++    fn take_table_blocks(&mut self, code_words: &[u32], code_lens: &[u8]) -> Result<()> {
++        self.table_blocks += table_blocks(code_words, code_lens);
++
++        if self.table_blocks > Self::MAX_TABLE_BLOCKS {
++            return decode_error("vorbis: codebooks exceed the table block limit");
++        }
++
++        Ok(())
++    }
++
++    fn take_entries(&mut self, entries: u32) -> Result<()> {
++        self.entries += u64::from(entries);
++
++        if self.entries > Self::MAX_ENTRIES {
++            return decode_error("vorbis: codebooks exceed the entry limit");
++        }
++
++        Ok(())
++    }
++
++    fn take_lookup_values(&mut self, entries: u32, dimensions: u16) -> Result<()> {
++        self.lookup_values += u64::from(entries) * u64::from(dimensions);
++
++        if self.lookup_values > Self::MAX_LOOKUP_VALUES {
++            return decode_error("vorbis: codebooks exceed the lookup value limit");
++        }
++
++        Ok(())
++    }
++}
++
++/// The blocks `CodebookBuilder` makes for these codewords with 8 bits per read: the root, and one
++/// for each distinct prefix of 8, 16 or 24 bits that a longer codeword continues. Holds at most
++/// three prefixes per entry, which the entry limit bounds.
++fn table_blocks(code_words: &[u32], code_lens: &[u8]) -> u64 {
++    let mut prefixes = Vec::new();
++
++    for (&word, &len) in code_words.iter().zip(code_lens) {
++        let len = u32::from(len);
++        let mut depth = 8;
++
++        while depth < len {
++            prefixes.push((u64::from(depth) << 32) | u64::from(word >> (len - depth)));
++            depth += 8;
++        }
++    }
++
++    prefixes.sort_unstable();
++    prefixes.dedup();
++
++    1 + prefixes.len() as u64
++}
++
+ impl VorbisCodebook {
+-    pub fn read<B: ReadBitsRtl>(bs: &mut B) -> Result<Self> {
++    pub fn read<B: ReadBitsRtl>(bs: &mut B, budget: &mut CodebookBudget) -> Result<Self> {
+         // Verify codebook synchronization word.
+         let sync = bs.read_bits_leq32(24)?;
+ 
+@@ -233,6 +320,14 @@
+         let codebook_dimensions = bs.read_bits_leq32(16)? as u16;
+         let codebook_entries = bs.read_bits_leq32(24)?;
+ 
++        // No encoder writes a codebook of no dimensions, and the lookup table code divides by
++        // the dimension count.
++        if codebook_dimensions == 0 {
++            return decode_error("vorbis: codebook has no dimensions");
++        }
++
++        budget.take_entries(codebook_entries)?;
++
+         // Ordered flag.
+         let is_length_ordered = bs.read_bool()?;
+ 
+@@ -303,6 +398,8 @@
+         let vq_vec = match lookup_type & 0xf {
+             0 => None,
+             1 | 2 => {
++                budget.take_lookup_values(codebook_entries, codebook_dimensions)?;
++
+                 let min_value = float32_unpack(bs.read_bits_leq32(32)?);
+                 let delta_value = float32_unpack(bs.read_bits_leq32(32)?);
+                 let value_bits = bs.read_bits_leq32(4)? + 1;
+@@ -350,6 +447,8 @@
+         // Generate a canonical list of codewords given the set of codeword lengths.
+         let code_words = synthesize_codewords(&code_lens)?;
+ 
++        budget.take_table_blocks(&code_words, &code_lens)?;
++
+         // Generate the values associated for each codeword.
+         // TODO: Should unused entries be 0 or actually the correct value?
+         let values: Vec<u32> = (0..codebook_entries).collect();
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -4,6 +4,9 @@
+ // This Source Code Form is subject to the terms of the Mozilla Public
+ // License, v. 2.0. If a copy of the MPL was not distributed with this
+ // file, You can obtain one at https://mozilla.org/MPL/2.0/.
++//
++// Modified for abgen (see patches/ in this directory): the codebooks of a setup header are
++// bounded in total entries and total lookup values before anything is allocated for them.
+ 
+ #![warn(rust_2018_idioms)]
+ #![forbid(unsafe_code)]
+@@ -514,7 +517,8 @@
+ 
+ fn read_codebooks(bs: &mut BitReaderRtl<'_>) -> Result<Vec<VorbisCodebook>> {
+     let count = bs.read_bits_leq32(8)? + 1;
+-    (0..count).map(|_| VorbisCodebook::read(bs)).collect()
++    let mut budget = codebook::CodebookBudget::new();
++    (0..count).map(|_| VorbisCodebook::read(bs, &mut budget)).collect()
+ }
+ 
+ fn read_time_domain_transforms(bs: &mut BitReaderRtl<'_>) -> Result<()> {

@@ -81,7 +81,7 @@ The default `server` feature builds the complete service. Reusable consumers sho
 | `server` (default) | HTTP/registry stack, `gpu`, `cli`, `web-pack`, and `scene-runtime` | `abgen` server |
 | `gpu` | native wgpu/CUDA dispatch | server, build/corpus/verify CLIs, Lambda |
 | `web-pack` | BV WebGPU pack emission plus DDS/glTF JSON dependencies | server, build/corpus CLIs |
-| `bevy-variants` | **prototype** Bevy variants lane (per-entity manifest of BC KTX2 / GLB variants named by source CID and encoder generation, reused across entities); implies `web-pack` | server |
+| `bevy-variants` | **prototype** Bevy variants lane (per-entity manifest of BC KTX2 / GLB / mono Ogg Vorbis audio variants named by source CID and encoder generation, reused across entities); also pulls the `symphonia` and `vorbis_rs` crates for the opt-in audio class; implies `web-pack` | server |
 | `scene-runtime` | QuickJS fallback for suspicious static LOD placements; each scene runs in a short-lived child process (seccomp-confined on Linux; separate process and empty environment elsewhere). Binaries must call `scenerun::run_sandbox_child_if_requested()` first thing in `main`; `abgen --scene-sandbox-check` proves a deployment can run scenes. Where a Linux runtime refuses seccomp (AWS Lambda rejects `PR_SET_NO_NEW_PRIVS`), the default policy refuses scenes; `ABGEN_SANDBOX_SECCOMP=auto` runs them in the separate process without the filter and warns once | server, LOD CLI, Lambda |
 | `cli` | tracing subscriber and CLI logging | server and LOD CLI |
 
@@ -336,7 +336,7 @@ request waits up to the deadline, builds finish in the background. Knobs: `ABGEN
 ### Bevy variants lane (prototype)
 Per entity (scene, wearable or emote), a manifest mapping each original content CID to the paths
 of its GPU-ready variants for the Bevy explorer. A path's prefix letter is its class (`t` BC KTX2,
-`m` `glb-br`, `g` GLB); the KTX2 header carries the BC format and size. The full entry of a
+`m` `glb-br`, `g` GLB, `a` mono Ogg Vorbis audio); the KTX2 header carries the BC format and size. The full entry of a
 variant (its CID, format, dimensions, size) lives in its record beside it, which is never served:
 a key's bytes are immutable within its generation and served `immutable`, so the client trusts
 the path. The client loads a variant when the manifest lists one it supports and falls back to
@@ -344,7 +344,8 @@ the original file on anything else, so the lane can be switched off at any time.
 `crate/src/bevyvariants` (feature `bevy-variants`, on with `server`).
 
 - `GET /bevy/manifest/{entity}.json` - `{"v":3,"lanes":{"glb":"g4","mesh":"m2","texture":"t4"},"files":{"<original cid>":["bevy/t4/<original cid>_srgb"]}}`
-  (at most one path per class per original: a texture, a `glb-br` and a `glb`, in order of
+  (with audio variants on, `lanes` also names `"audio":"a1"`. At most one path per class per
+  original: a texture, a `glb-br`, a `glb` and an `ogg-mono`, in order of
   preference: clients load the first they support, so a `.glb` lists its `glb` variant before
   its `glb-br` copy). 404 while absent, and while every copy on disk was built from an older
   generation or schema (`X-Abgen-Reason: bevy-variants-stale`, see the asset lane below).
@@ -373,6 +374,8 @@ doing any work and looks for its record the way the Unity lanes probe
   variants). A Zstandard level other than the default is part of the prefix (`t4z9`).
 - `glb-br` models: `bevy/m{MESH_GEN}/{sourceCid}` (a `.gltf` source only ever gets a `not-glb`
   record there).
+- audio: `bevy/a{AUDIO_GEN}/{sourceCid}` (the clip's bytes are the only input; no Zstandard
+  suffix, there is no KTX2 inside).
 - GLB variants: `bevy/g{GLB_GEN}/{sourceCid}`; a `.gltf` source gets a digest of the
   external `.bin` buffers it inlines appended (`{sourceCid}_{16 hex}`), the same `.gltf` beside
   different `.bin` files being two variants. Image URIs are left untouched, so they are not inputs.
@@ -398,10 +401,13 @@ the originals, and the next conversion of the entity tries again. Records left i
 may have died before uploading). The offline build (`abgen-corpus --bevy-variants`) uses only the records
 in its output directory.
 
-Versioning is three integers in `crate/src/bevyvariants/mod.rs`: `TEX_GEN` (BC encoders, levels,
+Versioning is four integers in `crate/src/bevyvariants/mod.rs`: `TEX_GEN` (BC encoders, levels,
 size cap, KTX2 writer, UASTC transcode), `MESH_GEN` (model variants: 2 = the original `.glb`
 plus its `.br` sidecar) and `GLB_GEN` (GLB variants: their rewrite rules and the encoders inside,
-so it moves whenever `TEX_GEN` does; 4 = no size gate on embedded images plus `.br` sidecars).
+so it moves whenever `TEX_GEN` does; 4 = no size gate on embedded images plus `.br` sidecars) and
+`AUDIO_GEN` (audio variants: the decoder, the channel mean, the Vorbis encoder and its settings;
+1 = mono Ogg Vorbis at quality 0.3, and the `symphonia` and `vorbis_rs` versions are pinned
+exactly because an update changes the bytes).
 `TEX_GEN` 4 drops the size gate. Bump one when its encoder's output bytes change: every key of that class moves to a new
 prefix, the previous prefix (`bevy/t1/`, …) is garbage and can be deleted whole, and manifests
 built from it (their `lanes` name it) read as stale until the entity's next build, which re-encodes only that class.
@@ -411,7 +417,7 @@ appended (`t4e2`, `m2e2`), so every key misses, every manifest reads as stale an
 re-encodes into the new prefixes, without a release. Setting it back finds the old prefixes again.
 No per-recipe digests: skins, animations and textures referenced by a model do not change the
 model variant's bytes, so they are not in its name. The option toggles
-(`models`, `glb_variants`, `precompress_br`) are not generations: a reused `glb-br` variant whose
+(`models`, `glb_variants`, `precompress_br`, `audio`) are not generations: a reused `glb-br` variant whose
 record has no `.br` sidecar gets one added, and turning precompression off stops building model
 variants (GLB variants are still built, without sidecars) but leaves existing sidecars in place.
 
@@ -471,7 +477,34 @@ release, never on the machine or thread count; a new libzstd release is a `TEX_G
   precompression (`ABGEN_BEVY_PRECOMPRESS=none` or `--bevy-precompress none`) no model variants
   are built, since the sidecar is all they add. Standalone KTX2 variants are never Brotli'd. On a
   read-through miss the edge fetches the sidecar beside the variant when the client accepts `br`.
-- nothing for scene code, source maps, audio, video or display-only thumbnails.
+- audio (format `ogg-mono`, class `a`, generation 1), **off by default** (`ABGEN_BEVY_AUDIO=1`
+  on the server and the lambda, `--bevy-audio` / `--bevy-no-audio` on `abgen-corpus`): every
+  `.mp3` or `.ogg` file (extension matched case-insensitively) is decoded gapless (symphonia,
+  pure Rust; the encoder delay and padding the source's container records are trimmed: the end
+  granule of an Ogg stream, the LAME tag of an MP3; an MP3 whose tag records no delay or padding, or more than its
+  frame count, is decoded as it is), each frame is averaged across its channels to one (`(l + r) / 2` for
+  stereo) at the source sample rate, with no resampling, and encoded as Ogg Vorbis (libvorbis
+  through `vorbis_rs`; VBR quality 0.3, fixed stream serial 0, so the bytes depend on the clip
+  alone). The variant is named by the source CID, has no `.br` sidecar and is listed with
+  `kind` `audio`. No variant, with a final record: `already-mono` (one channel already),
+  `undecodable` (the decoder rejects the file, or it has no frames; a malformed packet is
+  skipped, as a player skips it, up to 8 of them or one packet in a hundred, and a clip with
+  more is refused), `unsupported` (the header declares a sample rate above
+  192 kHz or more than 8 channels), `too-long` (over 600 seconds at the declared rate, or over
+  28,800,000 frames whatever the rate, which bounds the decode memory: 4 bytes a frame of mono
+  `f32`) and `error` (the encoder refuses the clip or fails on it).
+  A `.wav` or `.flac` file gets no variant and no record: a lossless original decodes
+  sample-exact and loops seamlessly, while the Explorer's decoder returns the tail padding of an
+  Ogg Vorbis stream, so lossless clips keep their originals. The container is probed, not taken
+  from the extension: WAV bytes in a `.mp3` or `.ogg` file decode as WAV and get a variant,
+  within the same limits.
+  A clip is untrusted input: the Vorbis decoder is a vendored copy of `symphonia-codec-vorbis`
+  that bounds what a setup header's codebooks may allocate, and every sample handed to the
+  encoder is finite and within four times full scale (a sample that is not finite is silence).
+  A fetch failure (`missing`) is not final: no record, and the entity's manifest is not written
+  until a later build gets the clip. It is off by default because a lane in `lanes` makes every stored manifest not
+  current, so the lane stays opt-in until an operator schedules the rebuild.
+- nothing for scene code, source maps, video or display-only thumbnails.
 
 Rows are top-down (Bevy and glTF's top-left UV origin), unlike the Unity lanes, which flip.
 Prebuild a corpus the server serves as is:
@@ -484,8 +517,9 @@ A second run into the same `./out` (or another entity sharing files) reuses ever
 record is there and encodes only the rest. `abgen-corpus --bevy-variants` prints one
 `BEVY_STATS {json}` line per entity (stage times summed over files - probe, fetch, decode, resize,
 BC1/BC5/BC7 encode, the BC1 PSNR check, UASTC->BC7 transcode, zstd, brotli,
-hash+write - counts and bytes by format and source, no-variant reasons, BC1 rejections, `reused_textures` / `reused_models`, and the `model_variants` totals:
-models, variant and `.br` bytes, size-gated attempts; and the `glb_variants` totals) and writes the full stats, per-file rows included, to
+hash+write, audio - counts and bytes by format and source, no-variant reasons, BC1 rejections, `reused_textures` / `reused_models` / `reused_audio`, and the `model_variants` totals:
+models, variant and `.br` bytes, size-gated attempts; the `glb_variants` totals; and the
+`audio_variants` totals) and writes the full stats, per-file rows included, to
 `./out/bevy-variants-stats.json`.
 ### Bevy far LOD copy
 Beside every published far LOD GLB (`LOD/lods-unity/lods/{sceneId}_1.glb`, the gltfpack-layout

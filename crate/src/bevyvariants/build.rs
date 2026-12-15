@@ -6,10 +6,11 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use super::audio::{self, audio_reason_is_final, NoAudioVariant};
 use super::glbbr::{self, NoModelVariant};
 use super::model::{image_uses, transform_model_with, NoGlbVariant};
 use super::stats::{
-    elapsed_ns, timed, BuildStats, FileStat, GlbStat, ModelStat, NoVariant, StageTimes,
+    elapsed_ns, timed, AudioStat, BuildStats, FileStat, GlbStat, ModelStat, NoVariant, StageTimes,
 };
 use super::texture::{encode_texture_with, source_kind, Miss, Slot, TexOptions, Uses};
 use super::{
@@ -41,6 +42,11 @@ pub struct BuildOptions {
     /// Operator epoch (`ABGEN_BEVY_EPOCH`, unset by default): appended to every prefix as
     /// `e{N}`, so setting or changing it starts every class over without a release.
     pub epoch: Option<u32>,
+    /// Audio variants (the `a` class, [`super::audio`]): each `.mp3` or `.ogg` clip as
+    /// one-channel Ogg Vorbis (a `.wav` or `.flac` clip gets none). Off by default (`ABGEN_BEVY_AUDIO=1` turns it on): a lane
+    /// in [`BuildOptions::lanes`] makes every stored manifest not current, so the lane stays
+    /// opt-in until an operator schedules the rebuild it implies.
+    pub audio: bool,
 }
 
 impl Default for BuildOptions {
@@ -51,6 +57,7 @@ impl Default for BuildOptions {
             precompress_br: true,
             zstd_level: crate::ktx2_write::DEFAULT_ZSTD_LEVEL,
             epoch: None,
+            audio: false,
         }
     }
 }
@@ -61,6 +68,8 @@ pub const ZSTD_LEVEL_ENV: &str = "ABGEN_BEVY_ZSTD_LEVEL";
 pub const GLB_VARIANTS_ENV: &str = "ABGEN_BEVY_GLB_VARIANTS";
 /// `0` turns [`BuildOptions::models`] off.
 pub const MODELS_ENV: &str = "ABGEN_BEVY_MODELS";
+/// `1` turns [`BuildOptions::audio`] on.
+pub const AUDIO_ENV: &str = "ABGEN_BEVY_AUDIO";
 /// `none` turns [`BuildOptions::precompress_br`] off; `br` (the default) keeps it on.
 pub const PRECOMPRESS_ENV: &str = "ABGEN_BEVY_PRECOMPRESS";
 
@@ -86,7 +95,8 @@ impl BuildOptions {
     /// `ABGEN_BEVY_PRECOMPRESS=none` stops storing `.br` sidecars, so model variants too
     /// (default on);
     /// `ABGEN_BEVY_ZSTD_LEVEL` (1..=19) sets the Zstandard level (default 19; an invalid value
-    /// is logged and the default is used); `ABGEN_BEVY_EPOCH` sets the epoch (default unset).
+    /// is logged and the default is used); `ABGEN_BEVY_EPOCH` sets the epoch (default unset);
+    /// `ABGEN_BEVY_AUDIO=1` turns audio variants on (default off).
     pub fn from_env() -> Self {
         let zstd_level = match std::env::var(ZSTD_LEVEL_ENV) {
             Ok(v) => match v
@@ -109,6 +119,7 @@ impl BuildOptions {
             precompress_br: precompress_from_env(),
             zstd_level,
             epoch: super::epoch_from_env(),
+            audio: crate::clihelp::env_bool(AUDIO_ENV, false),
         }
     }
 
@@ -142,6 +153,12 @@ impl BuildOptions {
             out.insert(
                 Class::Glb.lane().to_string(),
                 Class::Glb.prefix(self.zstd_level, self.epoch),
+            );
+        }
+        if self.audio {
+            out.insert(
+                Class::Audio.lane().to_string(),
+                Class::Audio.prefix(self.zstd_level, self.epoch),
             );
         }
         out
@@ -206,6 +223,7 @@ pub struct BuildOutput {
 enum Kind {
     Model,
     Image,
+    Audio,
 }
 
 fn kind_of(file: &str) -> Option<Kind> {
@@ -217,8 +235,12 @@ fn kind_of(file: &str) -> Option<Kind> {
         .any(|e| f.ends_with(e))
     {
         Some(Kind::Image)
+    } else if [".mp3", ".ogg"].iter().any(|e| f.ends_with(e)) {
+        // Lossy clips only: a `.wav` or `.flac` original decodes sample-exact and loops
+        // seamlessly, which an Ogg Vorbis copy does not in the Explorer's decoder.
+        Some(Kind::Audio)
     } else {
-        // Scene code, source maps, audio, video and everything unknown: no variant.
+        // Scene code, source maps, lossless audio, video and everything unknown: no variant.
         None
     }
 }
@@ -413,6 +435,7 @@ fn static_format(name: &str) -> Option<&'static str> {
         "ktx2-bc7",
         glbbr::GLB_BR_FORMAT,
         "glb",
+        audio::AUDIO_FORMAT,
     ]
     .into_iter()
     .find(|f| *f == name)
@@ -485,6 +508,14 @@ fn uses_by_uri(
 /// One original's outcome: its hash and its manifest entries (one per class that gave one).
 type Row = (String, Vec<VariantEntry>);
 
+struct AudioOut {
+    row: Row,
+    stat: AudioStat,
+    uploads: Vec<Upload>,
+    /// The outcome is not final (see [`BuildOutput::incomplete`]).
+    incomplete: bool,
+}
+
 struct ModelOut {
     row: Row,
     stat: Option<ModelStat>,
@@ -520,6 +551,7 @@ pub fn build_entity_variants(
     let tex_prefix = Class::Texture.prefix(opts.zstd_level, opts.epoch);
     let mesh_prefix = Class::Mesh.prefix(opts.zstd_level, opts.epoch);
     let glb_prefix = Class::Glb.prefix(opts.zstd_level, opts.epoch);
+    let audio_prefix = Class::Audio.prefix(opts.zstd_level, opts.epoch);
     let tex_opts = opts.tex();
 
     // One (file, kind) per hash: the lexicographically first path, so the relative URIs a
@@ -529,7 +561,7 @@ pub fn build_entity_variants(
         let Some(kind) = kind_of(&c.file) else {
             continue;
         };
-        if skipped.contains(&c.hash) {
+        if skipped.contains(&c.hash) || (kind == Kind::Audio && !opts.audio) {
             continue;
         }
         let e = by_hash
@@ -547,6 +579,11 @@ pub fn build_entity_variants(
     let images: Vec<(&str, &str)> = by_hash
         .iter()
         .filter(|(_, (_, k))| *k == Kind::Image)
+        .map(|(h, (f, _))| (*h, *f))
+        .collect();
+    let audios: Vec<(&str, &str)> = by_hash
+        .iter()
+        .filter(|(_, (_, k))| *k == Kind::Audio)
         .map(|(h, (f, _))| (*h, *f))
         .collect();
 
@@ -1001,10 +1038,102 @@ pub fn build_entity_variants(
             },
         );
 
+    // Pass 3: audio, keyed by the source alone. Off unless `opts.audio`.
+    let audio_outs: Vec<AudioOut> = audios
+        .par_iter()
+        .map(|&(hash, file)| -> Result<AudioOut> {
+            let mut times = StageTimes::default();
+            let key = variant_key(&audio_prefix, hash);
+            let mut out = AudioOut {
+                row: (hash.to_string(), Vec::new()),
+                stat: AudioStat {
+                    hash: hash.to_string(),
+                    file: file.to_string(),
+                    original_size: 0,
+                    format: None,
+                    variant_path: None,
+                    variant_cid: None,
+                    variant_size: None,
+                    reason: None,
+                    reused: false,
+                    times,
+                },
+                uploads: Vec::new(),
+                incomplete: false,
+            };
+            if let Some(rec) = probe(lane, out_root, &key, &mut times) {
+                // `original_size` stays 0: the source was not fetched.
+                out.stat.reused = true;
+                match rec.variant {
+                    Some(v) => {
+                        out.stat.format = static_format(&v.format);
+                        out.stat.variant_path = Some(v.path.clone());
+                        out.stat.variant_cid = Some(v.cid.clone());
+                        out.stat.variant_size = Some(v.size);
+                        out.row.1.push(v);
+                    }
+                    None => out.stat.reason = rec.reason.as_deref().and_then(reason_of),
+                }
+            } else if let Some(bytes) = timed(&mut times.fetch_ns, || fetch(hash)) {
+                out.stat.original_size = bytes.len() as u64;
+                let caught = timed(&mut times.audio_ns, || {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        audio::mono_ogg(&bytes)
+                    }))
+                });
+                let outcome = caught.unwrap_or_else(|_| {
+                    tracing::warn!(entity = %entity, file = %file, "bevy audio variant panicked; skipped");
+                    Err(NoAudioVariant::Error)
+                });
+                match outcome {
+                    Ok(ogg) => {
+                        let e = entry(&key, &ogg, "audio", audio::AUDIO_FORMAT);
+                        let rec = Record {
+                            v: RECORD_VERSION,
+                            variant: Some(e.clone()),
+                            reason: None,
+                            br: false,
+                            uses: BTreeMap::new(),
+                        };
+                        out.uploads
+                            .extend(store(out_root, &key, Some(&ogg), None, &rec, &mut times)?);
+                        out.stat.format = Some(audio::AUDIO_FORMAT);
+                        out.stat.variant_path = Some(key.clone());
+                        out.stat.variant_cid = Some(e.cid.clone());
+                        out.stat.variant_size = Some(e.size);
+                        out.row.1.push(e);
+                    }
+                    Err(reason) => {
+                        out.stat.reason = Some(reason);
+                        if audio_reason_is_final(reason) {
+                            let rec = Record {
+                                v: RECORD_VERSION,
+                                variant: None,
+                                reason: Some(reason_name(reason)),
+                                br: false,
+                                uses: BTreeMap::new(),
+                            };
+                            out.uploads
+                                .extend(store(out_root, &key, None, None, &rec, &mut times)?);
+                        } else {
+                            out.incomplete = true;
+                        }
+                    }
+                }
+            } else {
+                out.stat.reason = Some(NoAudioVariant::Missing);
+                out.incomplete = true;
+            }
+            out.stat.times = times;
+            Ok(out)
+        })
+        .collect::<Result<_>>()?;
+
     let mut files: BTreeMap<String, Vec<VariantEntry>> = BTreeMap::new();
     let mut uploads: Vec<Upload> = tex_uploads.into_iter().flatten().collect();
     let mut model_stats: Vec<ModelStat> = Vec::with_capacity(model_outs.len());
     let mut glb_stats: Vec<GlbStat> = Vec::new();
+    let mut audio_stats: Vec<AudioStat> = Vec::with_capacity(audio_outs.len());
     let mut incomplete: Vec<String> = file_stats
         .iter()
         .filter(|s| s.reason.is_some_and(|r| !texture_reason_is_final(r)))
@@ -1013,6 +1142,11 @@ pub fn build_entity_variants(
     for (&(_, file), m) in models.iter().zip(&model_outs) {
         if m.incomplete {
             incomplete.push(file.to_string());
+        }
+    }
+    for a in &audio_outs {
+        if a.incomplete {
+            incomplete.push(a.stat.file.clone());
         }
     }
     incomplete.sort();
@@ -1028,6 +1162,13 @@ pub fn build_entity_variants(
         uploads.extend(m.uploads);
         model_stats.extend(m.stat);
         glb_stats.extend(m.glb);
+    }
+    for a in audio_outs {
+        if !a.row.1.is_empty() {
+            files.entry(a.row.0).or_default().extend(a.row.1);
+        }
+        uploads.extend(a.uploads);
+        audio_stats.push(a.stat);
     }
     let manifest = Manifest {
         v: MANIFEST_VERSION,
@@ -1056,6 +1197,7 @@ pub fn build_entity_variants(
     stats.models = models.len() as u64;
     stats.add_models(model_stats);
     stats.add_glbs(glb_stats);
+    stats.add_audio(audio_stats);
     let built: BTreeMap<&str, u64> = uploads
         .iter()
         .filter(|u| !u.record && !u.key.ends_with(".br"))
@@ -1078,12 +1220,13 @@ pub fn build_entity_variants(
 }
 
 /// Where a variant goes in its file's manifest list, by its class (the prefix letter):
-/// `g` (GLB with BC textures) first, then `m` (`glb-br`), then anything else.
+/// `g` (GLB with BC textures) first, then `m` (`glb-br`), then `a` (audio), then anything else.
 fn class_preference(path: &str) -> u8 {
     match path.split('/').nth(1).and_then(|p| p.bytes().next()) {
         Some(b'g') => 0,
         Some(b'm') => 1,
-        _ => 2,
+        Some(b'a') => 2,
+        _ => 3,
     }
 }
 

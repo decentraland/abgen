@@ -23,6 +23,7 @@ fn bevy_options(
     no_models: bool,
     precompress_br: Option<bool>,
     zstd_level: Option<i32>,
+    audio: Option<bool>,
 ) -> Result<abgen::bevyvariants::BuildOptions> {
     Ok(abgen::bevyvariants::BuildOptions {
         // An explicit `--bevy-[no-]glb-variants` wins over `ABGEN_BEVY_GLB_VARIANTS`.
@@ -35,6 +36,8 @@ fn bevy_options(
             None => env.zstd_level,
         },
         epoch: env.epoch,
+        // An explicit `--bevy-[no-]audio` wins over `ABGEN_BEVY_AUDIO`.
+        audio: audio.unwrap_or(env.audio),
     })
 }
 
@@ -47,6 +50,7 @@ pub(crate) fn run_bevy_variants(
     no_models: bool,
     precompress_br: Option<bool>,
     zstd_level: Option<i32>,
+    audio: Option<bool>,
 ) -> Result<()> {
     let opts = bevy_options(
         abgen::bevyvariants::BuildOptions::from_env(),
@@ -54,6 +58,7 @@ pub(crate) fn run_bevy_variants(
         no_models,
         precompress_br,
         zstd_level,
+        audio,
     )?;
     let started = std::time::Instant::now();
     let mut all_stats: Vec<serde_json::Value> = Vec::new();
@@ -109,8 +114,10 @@ pub(crate) fn run_bevy_variants(
                 all_stats.push(full);
                 originals += o.entries.len();
                 variants += o.stats.unique_variants as usize;
-                reused +=
-                    o.stats.reused_textures + o.stats.reused_models + o.stats.glb_variants.reused;
+                reused += o.stats.reused_textures
+                    + o.stats.reused_models
+                    + o.stats.glb_variants.reused
+                    + o.stats.reused_audio;
                 let g = &o.stats.glb_variants;
                 glbs.considered += g.considered;
                 glbs.variants += g.variants;
@@ -134,7 +141,7 @@ pub(crate) fn run_bevy_variants(
                     "bevy: {id}: {} originals, {} variants built, {} reused -> {}",
                     o.entries.len(),
                     o.stats.unique_variants,
-                    o.stats.reused_textures + o.stats.reused_models,
+                    o.stats.reused_textures + o.stats.reused_models + o.stats.reused_audio,
                     abgen::bevyvariants::manifest_path(out_root, id)
                         .map(|p| p.display().to_string())
                         .unwrap_or_default()
@@ -152,6 +159,7 @@ pub(crate) fn run_bevy_variants(
         "epoch": opts.epoch,
         "models": opts.models,
         "glb_variants": opts.glb_variants,
+        "audio": opts.audio,
         "precompress": if opts.precompress_br { "br" } else { "none" },
         "libzstd": abgen::ktx2_write::LIBZSTD_VERSION,
         "threads": rayon::current_num_threads(),
@@ -196,6 +204,7 @@ pub(crate) fn run_bevy_variants(
     _: bool,
     _: Option<bool>,
     _: Option<i32>,
+    _: Option<bool>,
 ) -> Result<()> {
     anyhow::bail!("--bevy-variants requires the bevy-variants feature (on by default via `server`)")
 }
@@ -214,38 +223,62 @@ mod tests {
             precompress_br: false,
             zstd_level: 9,
             epoch: Some(3),
+            audio: true,
         };
         // No flags: the environment's options as they are.
-        assert_eq!(bevy_options(on, None, false, None, None).unwrap(), on);
-        assert_eq!(bevy_options(off, None, false, None, None).unwrap(), off);
+        assert_eq!(bevy_options(on, None, false, None, None, None).unwrap(), on);
+        assert_eq!(
+            bevy_options(off, None, false, None, None, None).unwrap(),
+            off
+        );
         // `--bevy-glb-variants` / `--bevy-no-glb-variants` win over ABGEN_BEVY_GLB_VARIANTS.
         assert!(
-            bevy_options(off, Some(true), false, None, None)
+            bevy_options(off, Some(true), false, None, None, None)
                 .unwrap()
                 .glb_variants
         );
         assert!(
-            !bevy_options(on, Some(false), false, None, None)
+            !bevy_options(on, Some(false), false, None, None, None)
                 .unwrap()
                 .glb_variants
         );
         // `--bevy-precompress br|none` wins over ABGEN_BEVY_PRECOMPRESS.
         assert!(
-            bevy_options(off, None, false, Some(true), None)
+            bevy_options(off, None, false, Some(true), None, None)
                 .unwrap()
                 .precompress_br
         );
         assert!(
-            !bevy_options(on, None, false, Some(false), None)
+            !bevy_options(on, None, false, Some(false), None, None)
                 .unwrap()
                 .precompress_br
         );
         // `--bevy-no-models` only turns models off; ABGEN_BEVY_MODELS=0 stays off.
-        assert!(!bevy_options(on, None, true, None, None).unwrap().models);
-        assert!(!bevy_options(off, None, false, None, None).unwrap().models);
+        assert!(
+            !bevy_options(on, None, true, None, None, None)
+                .unwrap()
+                .models
+        );
+        assert!(
+            !bevy_options(off, None, false, None, None, None)
+                .unwrap()
+                .models
+        );
         // `--bevy-zstd-level` wins and is checked; the epoch is the environment's alone.
-        let o = bevy_options(off, None, false, None, Some(19)).unwrap();
+        let o = bevy_options(off, None, false, None, Some(19), None).unwrap();
         assert_eq!((o.zstd_level, o.epoch), (19, Some(3)));
-        assert!(bevy_options(on, None, false, None, Some(0)).is_err());
+        assert!(bevy_options(on, None, false, None, Some(0), None).is_err());
+        // `--bevy-audio` / `--bevy-no-audio` win over ABGEN_BEVY_AUDIO (off unless set).
+        assert!(!on.audio && off.audio);
+        assert!(
+            bevy_options(on, None, false, None, None, Some(true))
+                .unwrap()
+                .audio
+        );
+        assert!(
+            !bevy_options(off, None, false, None, None, Some(false))
+                .unwrap()
+                .audio
+        );
     }
 }

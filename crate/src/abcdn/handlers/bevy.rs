@@ -254,6 +254,15 @@ mod tests {
             Some("bevy/m1/bafkreiabc_0123456789abcdef".to_string())
         );
         assert!(bevy_target("bevy/t1z9/bafkreiabc_linear").is_some());
+        assert_eq!(
+            bevy_target("bevy/a1/bafkreiabc"),
+            Some(BevyTarget::Variant {
+                prefix: "a1".into(),
+                name: "bafkreiabc".into()
+            })
+        );
+        assert!(bevy_target("bevy/a1e2/bafkreiabc").is_some());
+        assert_eq!(bevy_target("bevy/a1/bafkreiabc.br"), None);
         for bad in [
             "bevy/manifest/bafkent",
             "bevy/manifest/../x.json",
