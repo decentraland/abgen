@@ -379,7 +379,7 @@ fn lane_prefixes_follow_generations_and_the_zstd_level() {
     .lanes();
     assert_eq!(audio_lanes.len(), lanes.len() + 1);
     assert_eq!(audio_lanes["audio"], format!("a{AUDIO_GEN}"));
-    assert_eq!(audio_lanes["audio"], "a1");
+    assert_eq!(audio_lanes["audio"], "a2");
     assert!(!m.is_current(&audio_lanes));
     let with_audio = Manifest {
         lanes: audio_lanes.clone(),
@@ -2277,10 +2277,10 @@ fn entity_build_adds_audio_variants_when_on() {
     let _ = std::fs::remove_dir_all(&out);
     let built = build_entity_variants(&scene, &lane, &out, opts).unwrap();
     assert!(built.incomplete.is_empty());
-    assert_eq!(built.manifest.lanes["audio"], "a1");
+    assert_eq!(built.manifest.lanes["audio"], "a2");
     assert_eq!(
         built.manifest.files["bafkstereo"],
-        vec!["bevy/a1/bafkstereo".to_string()]
+        vec!["bevy/a2/bafkstereo".to_string()]
     );
     assert_eq!(built.manifest.files.len(), 1);
     let entry = &built.entries["bafkstereo"][0];
@@ -2302,25 +2302,25 @@ fn entity_build_adds_audio_variants_when_on() {
     let ups: Vec<(&str, bool)> = built
         .uploads
         .iter()
-        .filter(|u| u.key.starts_with("bevy/a1/bafkstereo"))
+        .filter(|u| u.key.starts_with("bevy/a2/bafkstereo"))
         .map(|u| (u.key.as_str(), u.record))
         .collect();
     assert_eq!(
         ups,
         vec![
-            ("bevy/a1/bafkstereo", false),
-            ("bevy/a1/bafkstereo.json", true)
+            ("bevy/a2/bafkstereo", false),
+            ("bevy/a2/bafkstereo.json", true)
         ]
     );
     let rec =
-        Record::parse(&std::fs::read(key_path(&out, "bevy/a1/bafkstereo.json").unwrap()).unwrap())
+        Record::parse(&std::fs::read(key_path(&out, "bevy/a2/bafkstereo.json").unwrap()).unwrap())
             .unwrap();
     assert_eq!(rec.variant.as_ref(), Some(entry));
     assert!(!rec.br);
     // A mono clip and a file the decoder rejects have final records and no variant.
     for (hash, reason) in [("bafkmono", "already-mono"), ("bafkjunk", "undecodable")] {
         assert!(!built.entries.contains_key(hash));
-        let rk = record_key(&format!("bevy/a1/{hash}"));
+        let rk = record_key(&format!("bevy/a2/{hash}"));
         let r = Record::parse(&std::fs::read(key_path(&out, &rk).unwrap()).unwrap()).unwrap();
         assert_eq!((r.variant, r.reason.as_deref()), (None, Some(reason)));
     }
@@ -2330,8 +2330,8 @@ fn entity_build_adds_audio_variants_when_on() {
         assert!(!built.manifest.files.contains_key(hash));
         assert!(!fetches.lock().unwrap().iter().any(|h| h == hash));
         for key in [
-            format!("bevy/a1/{hash}"),
-            record_key(&format!("bevy/a1/{hash}")),
+            format!("bevy/a2/{hash}"),
+            record_key(&format!("bevy/a2/{hash}")),
         ] {
             assert!(!key_path(&out, &key).unwrap().exists());
         }
@@ -2360,7 +2360,7 @@ fn entity_build_adds_audio_variants_when_on() {
     let off = build_entity_variants(&scene, &lane, &out, BuildOptions::default()).unwrap();
     assert!(off.manifest.files.is_empty());
     assert!(!off.manifest.lanes.contains_key("audio"));
-    assert!(!out.join("bevy").join("a1").exists());
+    assert!(!out.join("bevy").join("a2").exists());
     let _ = std::fs::remove_dir_all(&out);
 
     // A clip that cannot be fetched is not final: no record, no manifest.
@@ -2377,6 +2377,101 @@ fn entity_build_adds_audio_variants_when_on() {
         vec!["sounds/a.ogg", "sounds/b.MP3", "sounds/c.mp3"]
     );
     assert!(!manifest_path(&out, "bafkentitya").unwrap().exists());
-    assert!(!out.join("bevy").join("a1").exists());
+    assert!(!out.join("bevy").join("a2").exists());
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn audio_variant_not_smaller_than_its_clip_is_not_kept() {
+    use super::audio::{sine_wav, NoAudioVariant};
+    // 80 frames are 364 bytes of WAV, less than the headers of an Ogg Vorbis stream; 0.4 s
+    // are 35 KB, far more than their mono Ogg Vorbis.
+    let tiny = sine_wav(2, 8_000, 0.01);
+    let tiny_len = tiny.len() as u64;
+    let mut blobs: HashMap<&str, Vec<u8>> = HashMap::new();
+    blobs.insert("bafktiny", tiny);
+    blobs.insert("bafklong", sine_wav(2, 22_050, 0.4));
+    let scene = scene_of(
+        "bafkentitygate",
+        &[
+            ("sounds/long.mp3", "bafklong"),
+            ("sounds/tiny.ogg", "bafktiny"),
+        ],
+    );
+    let fetches = std::sync::Mutex::new(Vec::<String>::new());
+    let counting = |h: &str| {
+        fetches.lock().unwrap().push(h.to_string());
+        blobs.get(h).cloned()
+    };
+    let probe = |_: &str| None;
+    let lane = Lane {
+        fetch: &counting,
+        probe: &probe,
+        stored: &|_: &str| -> Option<Vec<u8>> { None },
+        local_records: true,
+    };
+    let opts = BuildOptions {
+        audio: true,
+        ..BuildOptions::default()
+    };
+    let out = std::env::temp_dir().join(format!("abgen-bevy-audio-gate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    let built = build_entity_variants(&scene, &lane, &out, opts).unwrap();
+    // The gate is a final outcome: the build is complete and the manifest is written, with
+    // the gated clip absent from it (the client reads the original).
+    assert!(built.incomplete.is_empty());
+    assert!(manifest_path(&out, "bafkentitygate").unwrap().is_file());
+    let prefix = format!("bevy/a{AUDIO_GEN}");
+    assert_eq!(
+        built.manifest.files.keys().collect::<Vec<_>>(),
+        vec!["bafklong"]
+    );
+    assert!(!built.entries.contains_key("bafktiny"));
+    // No variant bytes on disk or in the uploads: only the record, with the reason.
+    let key = format!("{prefix}/bafktiny");
+    assert!(!key_path(&out, &key).unwrap().exists());
+    let ups: Vec<(&str, bool)> = built
+        .uploads
+        .iter()
+        .filter(|u| u.key.starts_with(&key))
+        .map(|u| (u.key.as_str(), u.record))
+        .collect();
+    assert_eq!(ups, vec![(record_key(&key).as_str(), true)]);
+    let rec =
+        Record::parse(&std::fs::read(key_path(&out, &record_key(&key)).unwrap()).unwrap()).unwrap();
+    assert_eq!(
+        (rec.variant, rec.reason.as_deref()),
+        (None, Some("size-gate"))
+    );
+    let a = &built.stats.audio_variants;
+    assert_eq!((a.considered, a.variants), (2, 1));
+    assert_eq!(a.no_variant.get("size-gate"), Some(&1));
+    assert_eq!(a.size_gated_original_bytes, tiny_len);
+    assert!(a.size_gated_variant_bytes >= tiny_len);
+    let row = built
+        .stats
+        .audio_files
+        .iter()
+        .find(|r| r.hash == "bafktiny")
+        .unwrap();
+    assert_eq!(row.reason, Some(NoAudioVariant::SizeGate));
+    assert_eq!(row.gated_size, Some(a.size_gated_variant_bytes));
+    assert!(row.variant_size.is_none() && row.variant_path.is_none());
+    assert_eq!(built.stats.unique_variants, 1);
+
+    // A second build reads the record: the clip is neither fetched nor encoded again.
+    fetches.lock().unwrap().clear();
+    let again = build_entity_variants(&scene, &lane, &out, opts).unwrap();
+    assert_eq!(again.manifest_bytes, built.manifest_bytes);
+    assert!(fetches.lock().unwrap().is_empty());
+    assert!(again.uploads.is_empty());
+    assert_eq!(again.stats.reused_audio, 2);
+    assert_eq!(again.stats.stages.audio_ns, 0);
+    let a = &again.stats.audio_variants;
+    assert_eq!(a.no_variant.get("size-gate"), Some(&1));
+    assert_eq!(
+        (a.size_gated_original_bytes, a.size_gated_variant_bytes),
+        (0, 0)
+    );
     let _ = std::fs::remove_dir_all(&out);
 }

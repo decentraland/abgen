@@ -359,7 +359,7 @@ the original file on anything else, so the lane can be switched off at any time.
 `crate/src/bevyvariants` (feature `bevy-variants`, on with `server`).
 
 - `GET /bevy/manifest/{entity}.json` - `{"v":3,"lanes":{"glb":"g4","mesh":"m2","texture":"t4"},"files":{"<original cid>":["bevy/t4/<original cid>_srgb"]}}`
-  (with audio variants on, `lanes` also names `"audio":"a1"`. At most one path per class per
+  (with audio variants on, `lanes` also names `"audio":"a2"`. At most one path per class per
   original: a texture, a `glb-br`, a `glb` and an `ogg-mono`, in order of
   preference: clients load the first they support, so a `.glb` lists its `glb` variant before
   its `glb-br` copy). 404 while absent, and while every copy on disk was built from an older
@@ -421,9 +421,10 @@ size cap, KTX2 writer, UASTC transcode), `MESH_GEN` (model variants: 2 = the ori
 plus its `.br` sidecar) and `GLB_GEN` (GLB variants: their rewrite rules and the encoders inside,
 so it moves whenever `TEX_GEN` does; 4 = no size gate on embedded images plus `.br` sidecars) and
 `AUDIO_GEN` (audio variants: the decoder, the channel mean, the Vorbis encoder and its settings;
-1 = mono Ogg Vorbis at quality 0.3, and the `symphonia` and `vorbis_rs` versions are pinned
-exactly because an update changes the bytes).
-`TEX_GEN` 4 drops the size gate. Bump one when its encoder's output bytes change: every key of that class moves to a new
+1 = mono Ogg Vorbis at quality 0.3, 2 = a variant that is not smaller than its clip is not kept;
+the `symphonia` and `vorbis_rs` versions are pinned exactly because an update changes the bytes).
+`TEX_GEN` 4 drops the size gate. Bump one when its encoder's output bytes change, or when the set of originals that get a
+variant does (a size gate added or dropped): every key of that class moves to a new
 prefix, the previous prefix (`bevy/t1/`, …) is garbage and can be deleted whole, and manifests
 built from it (their `lanes` name it) read as stale until the entity's next build, which re-encodes only that class.
 The generations live in code because they describe the encoders. The operator's lever is
@@ -492,7 +493,7 @@ release, never on the machine or thread count; a new libzstd release is a `TEX_G
   precompression (`ABGEN_BEVY_PRECOMPRESS=none` or `--bevy-precompress none`) no model variants
   are built, since the sidecar is all they add. Standalone KTX2 variants are never Brotli'd. On a
   read-through miss the edge fetches the sidecar beside the variant when the client accepts `br`.
-- audio (format `ogg-mono`, class `a`, generation 1), **off by default** (`ABGEN_BEVY_AUDIO=1`
+- audio (format `ogg-mono`, class `a`, generation 2), **off by default** (`ABGEN_BEVY_AUDIO=1`
   on the server and the lambda, `--bevy-audio` / `--bevy-no-audio` on `abgen-corpus`): every
   `.mp3` or `.ogg` file (extension matched case-insensitively) is decoded gapless (symphonia,
   pure Rust; the encoder delay and padding the source's container records are trimmed: the end
@@ -507,7 +508,15 @@ release, never on the machine or thread count; a new libzstd release is a `TEX_G
   more is refused), `unsupported` (the header declares a sample rate above
   192 kHz or more than 8 channels), `too-long` (over 600 seconds at the declared rate, or over
   28,800,000 frames whatever the rate, which bounds the decode memory: 4 bytes a frame of mono
-  `f32`) and `error` (the encoder refuses the clip or fails on it).
+  `f32`), `size-gate` (the variant is not smaller than the clip) and `error` (the encoder
+  refuses the clip or fails on it).
+  The size gate keeps a variant only when it has fewer bytes than its clip, as for the `.br`
+  sidecar of a `glb-br` model: the encoder's rate follows its quality setting (near 80 kbps for
+  a 44.1 or 48 kHz clip) and not the source's bitrate, and every Ogg Vorbis stream starts with
+  a few kilobytes of headers, so a stereo clip at a low bitrate, or one a fraction of a second
+  long, can come out larger. Such a clip is encoded once: the variant is not written or
+  uploaded, its `size-gate` record is, and the client reads the original. Each clip's row in
+  `bevy-variants-stats.json` has the dropped variant's size (`gated_size`).
   A `.wav` or `.flac` file gets no variant and no record: a lossless original decodes
   sample-exact and loops seamlessly, while the Explorer's decoder returns the tail padding of an
   Ogg Vorbis stream, so lossless clips keep their originals. The container is probed, not taken
@@ -534,7 +543,8 @@ record is there and encodes only the rest. `abgen-corpus --bevy-variants` prints
 BC1/BC5/BC7 encode, the BC1 PSNR check, UASTC->BC7 transcode, zstd, brotli,
 hash+write, audio - counts and bytes by format and source, no-variant reasons, BC1 rejections, `reused_textures` / `reused_models` / `reused_audio`, and the `model_variants` totals:
 models, variant and `.br` bytes, size-gated attempts; the `glb_variants` totals; and the
-`audio_variants` totals) and writes the full stats, per-file rows included, to
+`audio_variants` totals: clips, variant bytes, no-variant reasons, and the bytes of the clips and
+variants its size gate dropped) and writes the full stats, per-file rows included, to
 `./out/bevy-variants-stats.json`.
 ### Bevy far LOD copy
 Beside every published far LOD GLB (`LOD/lods-unity/lods/{sceneId}_1.glb`, the gltfpack-layout
