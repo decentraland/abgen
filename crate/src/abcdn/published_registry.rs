@@ -17,7 +17,9 @@ use crate::resolver::PLATFORMS;
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const BATCH_TIMEOUT: Duration = Duration::from_secs(10);
-const MANIFEST_LOOKUPS: usize = 16;
+const SMALL_BATCH_ENTITIES: usize = 4;
+const SMALL_LOOKUPS: usize = 4;
+const BULK_LOOKUPS: usize = 12;
 
 type ManifestKey = (String, &'static str);
 
@@ -25,7 +27,8 @@ type ManifestKey = (String, &'static str);
 pub(super) struct PublishedRegistry {
     base: String,
     agent: ureq::Agent,
-    slots: Arc<Semaphore>,
+    small_slots: Arc<Semaphore>,
+    bulk_slots: Arc<Semaphore>,
     cache: Cache<ManifestKey, Option<PublishedVersion>>,
 }
 
@@ -60,7 +63,8 @@ impl PublishedRegistry {
                 .max_redirects(0)
                 .build()
                 .into(),
-            slots: Arc::new(Semaphore::new(MANIFEST_LOOKUPS)),
+            small_slots: Arc::new(Semaphore::new(SMALL_LOOKUPS)),
+            bulk_slots: Arc::new(Semaphore::new(BULK_LOOKUPS)),
             cache: Cache::builder()
                 .max_capacity(100_000)
                 .time_to_live(Duration::from_secs(30))
@@ -75,6 +79,11 @@ impl PublishedRegistry {
         let entities: HashSet<_> = entities
             .filter(|id| !id.is_empty() && id.bytes().all(|ch| ch.is_ascii_alphanumeric()))
             .collect();
+        let (slots, parallelism) = if entities.len() <= SMALL_BATCH_ENTITIES {
+            (&self.small_slots, SMALL_LOOKUPS)
+        } else {
+            (&self.bulk_slots, BULK_LOOKUPS)
+        };
         let mut keys = entities
             .into_iter()
             .flat_map(|id| (0..PLATFORMS.len()).map(move |index| (id, PLATFORMS[index].1)));
@@ -82,11 +91,12 @@ impl PublishedRegistry {
         let mut versions = HashMap::<String, Map<String, serde_json::Value>>::new();
         tokio::time::timeout(BATCH_TIMEOUT, async {
             loop {
-                for (id, platform) in keys.by_ref().take(MANIFEST_LOOKUPS - lookups.len()) {
+                for (id, platform) in keys.by_ref().take(parallelism - lookups.len()) {
                     let key = (id.to_owned(), platform);
                     let registry = self.clone();
+                    let slots = slots.clone();
                     lookups.spawn(async move {
-                        let result = registry.lookup(&key).await?;
+                        let result = registry.lookup(&key, slots).await?;
                         Ok::<_, anyhow::Error>((key, result))
                     });
                 }
@@ -120,10 +130,19 @@ impl PublishedRegistry {
             .collect())
     }
 
-    async fn lookup(&self, key: &ManifestKey) -> Result<Option<PublishedVersion>> {
+    async fn lookup(
+        &self,
+        key: &ManifestKey,
+        slots: Arc<Semaphore>,
+    ) -> Result<Option<PublishedVersion>> {
+        if let Some(cached) = self.cache.get(key).await {
+            return Ok(cached);
+        }
+        // Acquire the lane before starting a shared cache load. A small
+        // request for the same key can proceed while a bulk request queues.
+        let slot = slots.acquire_owned().await?;
         self.cache
-            .try_get_with_by_ref(key, async {
-                let slot = self.slots.clone().acquire_owned().await?;
+            .try_get_with_by_ref(key, async move {
                 let agent = self.agent.clone();
                 let (id, platform) = key;
                 let url = format!("{}/manifest/{id}_{platform}.json", self.base);
@@ -213,6 +232,29 @@ fn parse_manifest(bytes: &[u8]) -> Result<Option<PublishedVersion>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn small_batches_can_load_manifests_while_the_bulk_lane_is_full() {
+        let (host, _) = crate::live::stub::serve(vec![(
+            "/manifest/scene1_mac.json".into(),
+            200,
+            br#"{"exitCode":0,"version":"v1002","files":["a_mac"]}"#.to_vec(),
+        )]);
+        let registry = PublishedRegistry::new(&format!("http://{host}")).unwrap();
+        let _bulk = registry
+            .bulk_slots
+            .acquire_many(BULK_LOOKUPS as u32)
+            .await
+            .unwrap();
+        let records = tokio::time::timeout(
+            Duration::from_secs(3),
+            registry.records(std::iter::once("scene1")),
+        )
+        .await
+        .expect("small lookups retain their own slots")
+        .unwrap();
+        assert_eq!(records["scene1"].0["assets"]["mac"]["version"], "v1002");
+    }
 
     #[test]
     fn only_valid_published_conversions_supply_a_version() {

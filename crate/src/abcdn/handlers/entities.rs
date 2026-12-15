@@ -1,19 +1,23 @@
 use super::*;
 
 const MAX_POINTERS: usize = 200;
-// Unity can send every parcel from a world manifest in one Registry request.
-const MAX_PUBLISHED_POINTERS: usize = 301 * 301;
+const MAX_PUBLISHED_POINTERS: usize = 2_000;
+// A world boot request can contain the entire parcel grid.
+const MAX_WORLD_POINTERS: usize = 301 * 301;
 const PUBLISHED_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(18);
+
+fn pointer_limit(published: bool, world: bool) -> usize {
+    match (published, world) {
+        (true, true) => MAX_WORLD_POINTERS,
+        (true, false) => MAX_PUBLISHED_POINTERS,
+        (false, _) => MAX_POINTERS,
+    }
+}
 
 fn parse_pointers(
     body: &serde_json::Value,
-    published: bool,
+    limit: usize,
 ) -> Result<Vec<String>, (StatusCode, &'static str)> {
-    let limit = if published {
-        MAX_PUBLISHED_POINTERS
-    } else {
-        MAX_POINTERS
-    };
     let pointers: Vec<String> = body
         .get("pointers")
         .and_then(|p| p.as_array())
@@ -233,6 +237,8 @@ async fn resolve_world_entities(
         for scene in &scenes {
             match crate::worlds::fetch_scene_entity(scene, remaining_secs()?) {
                 Ok(entity) => entities.push(entity),
+                // Manifest mode refuses an incomplete world so an outage
+                // cannot appear to have removed a published scene.
                 Err(error) if published => return Err(error),
                 Err(error) => {
                     tracing::warn!(
@@ -579,7 +585,8 @@ pub async fn post_entities_versions(
     State(state): State<AppState>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    let pointers = match parse_pointers(&body, state.published_registry.is_some()) {
+    let limit = pointer_limit(state.published_registry.is_some(), false);
+    let pointers = match parse_pointers(&body, limit) {
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
@@ -612,14 +619,15 @@ pub async fn post_entities_active(
     Query(query): Query<std::collections::HashMap<String, String>>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    let pointers = match parse_pointers(&body, state.published_registry.is_some()) {
-        Ok(p) => p,
-        Err(e) => return e.into_response(),
-    };
     let world = query
         .get("world_name")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let limit = pointer_limit(state.published_registry.is_some(), world.is_some());
+    let pointers = match parse_pointers(&body, limit) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
     let ents = match resolve_registry_entities(&state, world, pointers).await {
         Ok(e) => e,
         Err(resp) => return resp,
@@ -662,16 +670,27 @@ async fn entities_active_records(state: &AppState, ents: Vec<ResolvedEntity>) ->
 
 #[cfg(test)]
 mod active_tests {
-    use super::{active_by_pointer, parse_pointers, ResolvedEntity, MAX_PUBLISHED_POINTERS};
+    use super::{active_by_pointer, parse_pointers, pointer_limit, ResolvedEntity};
 
     #[test]
-    fn published_registry_has_a_separate_pointer_limit() {
-        let body = serde_json::json!({"pointers": vec!["0,0"; 201]});
-        assert!(parse_pointers(&body, false).is_err());
-        assert_eq!(parse_pointers(&body, true).unwrap().len(), 201);
-
-        let oversized = serde_json::json!({"pointers": vec!["0,0"; MAX_PUBLISHED_POINTERS + 1]});
-        assert!(parse_pointers(&oversized, true).is_err());
+    fn published_registry_reserves_the_full_grid_for_world_requests() {
+        let ordinary = serde_json::json!({"pointers": vec!["0,0"; 2_000]});
+        assert!(parse_pointers(&ordinary, pointer_limit(false, false)).is_err());
+        assert_eq!(
+            parse_pointers(&ordinary, pointer_limit(true, false))
+                .unwrap()
+                .len(),
+            2_000
+        );
+        let grid = serde_json::json!({"pointers": vec!["0,0"; 90_601]});
+        assert!(parse_pointers(&grid, pointer_limit(true, false)).is_err());
+        assert_eq!(
+            parse_pointers(&grid, pointer_limit(true, true))
+                .unwrap()
+                .len(),
+            90_601
+        );
+        assert!(parse_pointers(&grid, pointer_limit(false, true)).is_err());
     }
 
     fn ent(id: &str, ts: i64, pointers: &[&str]) -> ResolvedEntity {

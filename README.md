@@ -145,11 +145,13 @@ Successful manifests supply their own platform version and build date. Missing
 and failed manifests leave that platform pending. An origin error or invalid
 manifest returns HTTP 502. Available and missing versions are cached for 30
 seconds. This mode serves already-published builds and skips the eager build
-trigger for these Registry requests. It accepts up to 90,601 pointers, the
-largest world parcel grid sent by Unity. The resolver batches HTTP content
-requests, and manifest lookups run with bounded concurrency. World queries
-require an explicit `ABGEN_WORLDS_CONTENT_URL`. HTTP entity resolution uses
-Catalyst's `fields=content,pointers,metadata` projection to read held entities.
+trigger for these Registry requests. Ordinary requests accept up to 2,000
+pointers. A request with `world_name` can send up to 90,601. Small batches
+have four dedicated manifest fetch slots, and larger batches share twelve.
+World queries require an explicit `ABGEN_WORLDS_CONTENT_URL`. The resolver
+uses the configured content database when available. Its HTTP alternative
+uses Catalyst's `fields=content,pointers,metadata` projection to read held
+entities in batches of at most 1,000 selectors.
 
 ### S3 space cache (read-through + write-back)
 Enabled when `ABGEN_S3_BUCKET` is non-empty (or `ABGEN_USE_SPACE=1`):
