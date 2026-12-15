@@ -6,7 +6,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
 // Modified for abgen (see patches/ in this directory): the codebooks of a setup header are
-// bounded in total entries and total lookup values before anything is allocated for them.
+// bounded in total entries, total lookup values and total decode table blocks before anything
+// is allocated for them, and a codebook of no dimensions is refused.
 
 use symphonia_core::errors::{decode_error, Result};
 use symphonia_core::io::{
@@ -223,24 +224,44 @@ pub struct VorbisCodebook {
     vq_vec: Option<Vec<f32>>,
 }
 
-/// What the codebooks of one setup header may add up to. Both counts come from header fields
+/// What the codebooks of one setup header may add up to. The counts come from header fields
 /// that cost a few bytes however large they are (24 bits of entries, 16 bits of dimensions,
-/// run-length coded codeword lengths), and every entry and lookup value is allocated for, so
-/// they are checked before any allocation.
+/// run-length coded codeword lengths), and every entry, lookup value and table block is
+/// allocated for, so each is checked before its allocation.
+///
+/// The limits are several times what libvorbis writes: over every quality from -1 to 10, one
+/// to eight channels and 8 to 192 kHz, its largest setup header has 19,413 entries, 85,928
+/// lookup values and 1,781 table blocks.
 pub struct CodebookBudget {
     entries: u64,
     lookup_values: u64,
+    table_blocks: u64,
 }
 
 impl CodebookBudget {
     /// Most codebook entries in one setup header, over all its codebooks.
-    pub const MAX_ENTRIES: u64 = 1 << 22;
+    pub const MAX_ENTRIES: u64 = 1 << 17;
     /// Most unpacked lookup values (entries times dimensions) in one setup header, over all
-    /// its codebooks. libvorbis bounds each codebook to fewer than 2^24.
-    pub const MAX_LOOKUP_VALUES: u64 = 1 << 24;
+    /// its codebooks: 4 MiB of `f32`.
+    pub const MAX_LOOKUP_VALUES: u64 = 1 << 20;
+    /// Most decode table blocks in one setup header, over all its codebooks. A block is up to
+    /// 256 table entries of 8 bytes, so this bounds the tables at 32 MiB. The block count
+    /// follows the codeword lengths, not the entry count: deep codewords under distinct
+    /// prefixes each need blocks of their own.
+    pub const MAX_TABLE_BLOCKS: u64 = 1 << 14;
 
     pub fn new() -> Self {
-        CodebookBudget { entries: 0, lookup_values: 0 }
+        CodebookBudget { entries: 0, lookup_values: 0, table_blocks: 0 }
+    }
+
+    fn take_table_blocks(&mut self, code_words: &[u32], code_lens: &[u8]) -> Result<()> {
+        self.table_blocks += table_blocks(code_words, code_lens);
+
+        if self.table_blocks > Self::MAX_TABLE_BLOCKS {
+            return decode_error("vorbis: codebooks exceed the table block limit");
+        }
+
+        Ok(())
     }
 
     fn take_entries(&mut self, entries: u32) -> Result<()> {
@@ -264,6 +285,28 @@ impl CodebookBudget {
     }
 }
 
+/// The blocks `CodebookBuilder` makes for these codewords with 8 bits per read: the root, and one
+/// for each distinct prefix of 8, 16 or 24 bits that a longer codeword continues. Holds at most
+/// three prefixes per entry, which the entry limit bounds.
+fn table_blocks(code_words: &[u32], code_lens: &[u8]) -> u64 {
+    let mut prefixes = Vec::new();
+
+    for (&word, &len) in code_words.iter().zip(code_lens) {
+        let len = u32::from(len);
+        let mut depth = 8;
+
+        while depth < len {
+            prefixes.push((u64::from(depth) << 32) | u64::from(word >> (len - depth)));
+            depth += 8;
+        }
+    }
+
+    prefixes.sort_unstable();
+    prefixes.dedup();
+
+    1 + prefixes.len() as u64
+}
+
 impl VorbisCodebook {
     pub fn read<B: ReadBitsRtl>(bs: &mut B, budget: &mut CodebookBudget) -> Result<Self> {
         // Verify codebook synchronization word.
@@ -276,6 +319,12 @@ impl VorbisCodebook {
         // Read codebook number of dimensions and entries.
         let codebook_dimensions = bs.read_bits_leq32(16)? as u16;
         let codebook_entries = bs.read_bits_leq32(24)?;
+
+        // No encoder writes a codebook of no dimensions, and the lookup table code divides by
+        // the dimension count.
+        if codebook_dimensions == 0 {
+            return decode_error("vorbis: codebook has no dimensions");
+        }
 
         budget.take_entries(codebook_entries)?;
 
@@ -397,6 +446,8 @@ impl VorbisCodebook {
 
         // Generate a canonical list of codewords given the set of codeword lengths.
         let code_words = synthesize_codewords(&code_lens)?;
+
+        budget.take_table_blocks(&code_words, &code_lens)?;
 
         // Generate the values associated for each codeword.
         // TODO: Should unused entries be 0 or actually the correct value?

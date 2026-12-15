@@ -10,7 +10,9 @@
 //! padding of an Ogg Vorbis stream, so a variant would put a gap in a seamless loop. The source
 //! is decoded gapless: the encoder delay and padding its container records (the end granule of
 //! an Ogg stream, the LAME tag of an MP3) are trimmed, not carried into the variant. An MP3
-//! without a LAME tag is decoded as it is.
+//! whose LAME tag records no delay or padding, or more than its frame count, is decoded as
+//! it is. WAV bytes probe as WAV whatever the file is named, so a `.mp3` or `.ogg` file that
+//! holds a WAV gets a variant too, within the same limits.
 //!
 //! A clip that is already mono,
 //! does not decode, declares a sample rate above [`AUDIO_MAX_RATE`] or more than
@@ -182,6 +184,18 @@ fn open(bytes: &[u8], gapless: bool) -> Result<Box<dyn FormatReader>, NoAudioVar
         .map_err(|_| NoAudioVariant::Undecodable)
 }
 
+/// Whether a clip opened as it is should be opened again gapless: see [`decode`].
+fn gapless(params: &CodecParameters) -> bool {
+    if params.codec == CODEC_TYPE_VORBIS {
+        return true;
+    }
+    if ![CODEC_TYPE_MP1, CODEC_TYPE_MP2, CODEC_TYPE_MP3].contains(&params.codec) {
+        return false;
+    }
+    let trim = u64::from(params.delay.unwrap_or(0)) + u64::from(params.padding.unwrap_or(0));
+    trim > 0 && params.n_frames.is_none_or(|n| n > trim)
+}
+
 /// The id and codec parameters of the track a clip is decoded from.
 fn default_track(format: &dyn FormatReader) -> Result<(u32, CodecParameters), NoAudioVariant> {
     let t = format.default_track().ok_or(NoAudioVariant::Undecodable)?;
@@ -196,15 +210,17 @@ fn default_track(format: &dyn FormatReader) -> Result<(u32, CodecParameters), No
 /// `reject_mono` stops at the first buffer of a one-channel clip.
 fn decode(bytes: &[u8], reject_mono: bool, limits: Limits) -> Result<Decoded, NoAudioVariant> {
     use NoAudioVariant::{AlreadyMono, TooLong, Undecodable, Unsupported};
-    // Gapless where the container records the trim exactly. An MP3 without a LAME tag has no
-    // delay or padding to trim, and its frame count may be an estimate from the bitrate, which
-    // the gapless reader would cut the clip at: such a clip is decoded as it is.
-    let mut format = open(bytes, true)?;
+    // Opened as it is first, then again gapless where the container records the trim:
+    // always for Ogg Vorbis (the granule positions), and for an MP3 only when its LAME tag
+    // records a delay or padding shorter than its frame count. Any other MP3 (no tag, the tag
+    // of another encoder, or a trim longer than the clip) has nothing trustworthy to trim by,
+    // and the frame count the reader has may be an estimate the gapless reader would cut it
+    // at. Checking the trim against the frame count first also keeps the gapless reader's
+    // own `frames - delay - padding` from wrapping.
+    let mut format = open(bytes, false)?;
     let (mut track_id, mut params) = default_track(format.as_ref())?;
-    if [CODEC_TYPE_MP1, CODEC_TYPE_MP2, CODEC_TYPE_MP3].contains(&params.codec)
-        && (params.delay.is_none() || params.padding.is_none())
-    {
-        format = open(bytes, false)?;
+    if gapless(&params) {
+        format = open(bytes, true)?;
         (track_id, params) = default_track(format.as_ref())?;
     }
     if reject_mono && params.channels.is_some_and(|c| c.count() == 1) {
@@ -535,23 +551,130 @@ mod tests {
         }
     }
 
+    /// Where the fixture's 12 audio frames start: after a 20-byte ID3 tag and a 182-byte
+    /// info frame (Xing "Info" tag with a frame count, then a "Lavf" LAME tag that records
+    /// 1,105 frames of delay and 294 of padding). Each frame is 576 samples.
+    const MP3_FRAMES: [usize; 12] = [
+        202, 306, 411, 515, 620, 724, 829, 933, 1038, 1142, 1247, 1351,
+    ];
+
     #[test]
-    fn an_mp3_without_a_lame_tag_is_decoded_as_it_is() {
-        // The fixture is a 20-byte ID3 tag, a 182-byte info frame (frame count, encoder
-        // delay and padding), then 12 audio frames of 576 samples. With the tag, the delay
-        // and padding are trimmed.
+    fn an_mp3_is_trimmed_only_by_a_delay_and_padding_it_records() {
         assert_eq!(
             decode_info(STEREO_MP3).unwrap(),
             (2, 22_050, FIXTURE_FRAMES)
         );
-        // Without it there is nothing to trim by, and the frame count the reader has is an
-        // estimate: every decoded frame is kept.
-        let (channels, rate, frames) = decode_info(&STEREO_MP3[202..]).unwrap();
+        // Without the info frame there is nothing to trim by, and the frame count the reader
+        // has is an estimate: every decoded frame is kept.
+        let (channels, rate, all) = decode_info(&STEREO_MP3[MP3_FRAMES[0]..]).unwrap();
         assert_eq!((channels, rate), (2, 22_050));
         assert!(
-            frames.is_multiple_of(576) && frames > FIXTURE_FRAMES && frames <= 12 * 576,
-            "{frames} frames"
+            all.is_multiple_of(576) && all > FIXTURE_FRAMES && all <= 12 * 576,
+            "{all} frames"
         );
+        let info = STEREO_MP3.windows(4).position(|w| w == b"Info").unwrap();
+        // Flags (all four fields present), then the frame count.
+        assert_eq!(STEREO_MP3[info + 4..info + 8], 15u32.to_be_bytes());
+        let count = info + 8;
+        // Frame count, byte count, table of contents, quality: then the LAME tag.
+        let lame = info + 8 + 4 + 4 + 100 + 4;
+        assert_eq!(&STEREO_MP3[lame..lame + 4], b"Lavf");
+        // The tag of another encoder records no delay or padding: decoded as it is, even with
+        // a frame count that disagrees with the frames that follow.
+        let mut other = STEREO_MP3.to_vec();
+        other[lame..lame + 4].copy_from_slice(b"Enc ");
+        other[count..count + 4].copy_from_slice(&3u32.to_be_bytes());
+        assert_eq!(decode_info(&other).unwrap(), (2, 22_050, all));
+        // A delay and padding longer than the frame count are not trusted either (and the
+        // gapless reader would compute a negative length from them).
+        let mut short = STEREO_MP3.to_vec();
+        short[count..count + 4].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(decode_info(&short).unwrap(), (2, 22_050, all));
+    }
+
+    #[test]
+    fn malformed_mp3_frames_are_skipped_up_to_the_limit() {
+        // All nine bits of a frame's first big_values (side information bits 22 to 30, after
+        // an 8-bit main_data_begin, 2 private bits and a 12-bit part2_3_length) make it 511,
+        // over the 288 the decoder accepts: the decoder reports the frame as malformed.
+        let corrupt = |n: usize| {
+            let mut clip = STEREO_MP3.to_vec();
+            for &f in MP3_FRAMES.iter().rev().take(n) {
+                assert_eq!(clip[f..f + 2], [0xff, 0xf3]);
+                clip[f + 4 + 2] |= 0x03;
+                clip[f + 4 + 3] |= 0xfe;
+            }
+            clip
+        };
+        assert!(mono_ogg(&corrupt(3)).is_ok());
+        assert_eq!(
+            mono_ogg(&corrupt(AUDIO_MAX_SKIPPED as usize + 1)),
+            Err(NoAudioVariant::Undecodable)
+        );
+    }
+
+    /// The Ogg page CRC: polynomial 0x04c11db7, no reflection, initial value 0.
+    fn ogg_crc(page: &[u8]) -> u32 {
+        let mut crc = 0u32;
+        for &b in page {
+            crc ^= u32::from(b) << 24;
+            for _ in 0..8 {
+                crc = if crc & 0x8000_0000 != 0 {
+                    (crc << 1) ^ 0x04c1_1db7
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+
+    /// Where the last page of `ogg` starts.
+    fn last_page(ogg: &[u8]) -> usize {
+        ogg.windows(4).rposition(|w| w == b"OggS").unwrap()
+    }
+
+    /// `ogg` with the granule position of its last page set to `granule`, and the page's CRC
+    /// computed again.
+    fn with_end_granule(ogg: &[u8], granule: u64) -> Vec<u8> {
+        let mut out = ogg.to_vec();
+        let last = last_page(&out);
+        let segments = usize::from(out[last + 26]);
+        let body: usize = out[last + 27..last + 27 + segments]
+            .iter()
+            .map(|&s| usize::from(s))
+            .sum();
+        assert_eq!(last + 27 + segments + body, out.len());
+        out[last + 6..last + 14].copy_from_slice(&granule.to_le_bytes());
+        out[last + 22..last + 26].fill(0);
+        let crc = ogg_crc(&out[last..]);
+        out[last + 22..last + 26].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn an_ogg_end_granule_cannot_lengthen_a_clip() {
+        let ogg = mono_ogg(&sine_wav(2, 48_000, 2.0)).unwrap();
+        assert_eq!(decode_info(&ogg).unwrap(), (1, 48_000, 96_000));
+        // The same granule again gives the same bytes: the CRC is computed as the page has it.
+        let last = last_page(&ogg);
+        let end = u64::from_le_bytes(ogg[last + 6..last + 14].try_into().unwrap());
+        assert_eq!(with_end_granule(&ogg, end), ogg);
+        // A huge one is refused from the header, before anything is decoded.
+        assert_eq!(
+            decode_info(&with_end_granule(&ogg, 1 << 40)),
+            Err(NoAudioVariant::TooLong)
+        );
+        // A smaller one cuts the clip there.
+        assert_eq!(
+            decode_info(&with_end_granule(&ogg, 48_000)).unwrap(),
+            (1, 48_000, 48_000)
+        );
+        // Zero leaves at most the audio of the pages read before the end was known.
+        match decode_info(&with_end_granule(&ogg, 0)) {
+            Ok((1, 48_000, n)) => assert!(n < 96_000, "{n} frames"),
+            other => assert_eq!(other, Err(NoAudioVariant::Undecodable)),
+        }
     }
 
     #[test]
@@ -666,41 +789,51 @@ mod tests {
         }
     }
 
+    /// A setup header that starts with one codebook of `dims` dimensions and `entries`
+    /// entries, every codeword `len` bits long (length ordered), and lookup type `lookup`.
+    fn one_codebook(dims: u32, entries: u32, len: u32, lookup: u32) -> Bits {
+        let mut b = Bits {
+            bytes: Vec::new(),
+            used: 0,
+        };
+        // One codebook, its sync pattern, dimensions and entries.
+        b.put(0, 8);
+        b.put(0x0056_4342, 24);
+        b.put(dims, 16);
+        b.put(entries, 24);
+        // Length ordered: the first length, then how many entries have it, in as many bits as
+        // the entry count needs.
+        b.put(1, 1);
+        b.put(len - 1, 5);
+        b.put(entries, 32 - entries.leading_zeros());
+        b.put(lookup, 4);
+        b
+    }
+
     #[test]
     fn a_vorbis_setup_header_cannot_size_its_own_codebooks() {
-        // One codebook of 2^24 - 1 entries: refused when the entry count is read, before the
-        // codeword lengths (which this header does not have) or any allocation.
-        let mut entries = Bits {
-            bytes: Vec::new(),
-            used: 0,
-        };
-        entries.put(0, 8);
-        entries.put(0x0056_4342, 24);
-        entries.put(1, 16);
-        entries.put(0x00ff_ffff, 24);
+        // 2^24 - 1 entries: refused when the entry count is read.
         assert_eq!(
-            vorbis_setup_error(&entries),
+            vorbis_setup_error(&one_codebook(1, 0x00ff_ffff, 24, 0)),
             Some("vorbis: codebooks exceed the entry limit")
         );
-        // One codebook of 2^20 entries (within the entry limit) and 31 dimensions, all its
-        // codewords one length, with a lookup table: 32,505,856 values, refused when the
-        // lookup type is read, before the table is unpacked.
-        let mut values = Bits {
-            bytes: Vec::new(),
-            used: 0,
-        };
-        values.put(0, 8);
-        values.put(0x0056_4342, 24);
-        values.put(31, 16);
-        values.put(1 << 20, 24);
-        // Length ordered, first length 20, and all 2^20 entries have it (a 21-bit count).
-        values.put(1, 1);
-        values.put(19, 5);
-        values.put(1 << 20, 21);
-        values.put(1, 4);
+        // 2^17 entries (the entry limit) of 31 dimensions with a lookup table: 4,063,232
+        // values, refused when the lookup type is read, before the table is unpacked.
         assert_eq!(
-            vorbis_setup_error(&values),
+            vorbis_setup_error(&one_codebook(31, 1 << 17, 17, 1)),
             Some("vorbis: codebooks exceed the lookup value limit")
+        );
+        // 2^17 codewords of 17 bits: a complete code within the entry limit, whose decode
+        // table needs a block for each of the 65,536 distinct 16-bit prefixes. Refused before
+        // the table is built.
+        assert_eq!(
+            vorbis_setup_error(&one_codebook(1, 1 << 17, 17, 0)),
+            Some("vorbis: codebooks exceed the table block limit")
+        );
+        // No dimensions.
+        assert_eq!(
+            vorbis_setup_error(&one_codebook(0, 1, 1, 0)),
+            Some("vorbis: codebook has no dimensions")
         );
     }
 

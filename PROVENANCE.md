@@ -68,8 +68,10 @@ One of symphonia's codec crates is vendored the way basisu is: `crate/third_part
 holds **symphonia-codec-vorbis** 0.5.5 (MPL-2.0) byte-for-byte as published (crate sha256 and
 upstream revision in its `upstream.lock.json`, every imported file's digest in
 `upstream-files.sha256`), with two patches applied. The first bounds the codebooks of a Vorbis setup
-header in total entries (2^22) and total lookup values (2^24) before anything is allocated for them,
-since both counts are header fields of a few bytes. The second allows two lints that
+header in total entries (2^17), total lookup values (2^20) and total decode table blocks (2^14, about
+32 MiB of tables) before anything is allocated for them, since those counts follow from header fields
+of a few bytes, and it refuses a codebook of no dimensions. The limits are several times what
+libvorbis writes at any quality, channel count and rate. The second allows two lints that
 abgen's clippy run, which covers this copy and its tests and is newer than upstream's, reports on the
 published code (`clippy::explicit_counter_loop` crate-wide, `clippy::never_loop` on one test); it
 changes no code. The changed files carry a notice of modification below
