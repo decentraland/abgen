@@ -20,6 +20,11 @@
 //! [`AUDIO_MAX_FRAMES`] gets no variant ([`NoAudioVariant`]). Decoding is symphonia (pure Rust), encoding is libvorbis through
 //! `vorbis_rs`; both are pinned exactly, because the variant bytes are CIDs.
 //!
+//! A variant is kept only when it is smaller than its clip ([`size_gated`]): the encoder's rate
+//! follows its quality setting, not the source's bitrate, and every Ogg Vorbis stream starts
+//! with a few kilobytes of headers, so a low-bitrate or very short clip can come out larger.
+//! Such a clip gets no variant (`size-gate`) and the client reads the original.
+//!
 //! A clip is untrusted input. What it can make the decoder allocate is bounded: the decoded
 //! audio by [`AUDIO_MAX_FRAMES`], and a Vorbis setup header's codebooks by the vendored
 //! `symphonia-codec-vorbis` (`crate/third_party`, the published crate with that bound added),
@@ -92,6 +97,8 @@ pub enum NoAudioVariant {
     Unsupported,
     /// More than [`AUDIO_MAX_SECONDS`] of audio, or more than [`AUDIO_MAX_FRAMES`] frames.
     TooLong,
+    /// The variant is not smaller than the clip ([`size_gated`]).
+    SizeGate,
     /// The encoder refused the clip or failed on it.
     Error,
 }
@@ -157,6 +164,13 @@ fn too_many_skipped(skipped: u64, packets: u64) -> bool {
 pub fn mono_ogg(bytes: &[u8]) -> Result<Vec<u8>, NoAudioVariant> {
     let d = decode(bytes, true, Limits::DEFAULT)?;
     encode(&d.mono, d.sample_rate)
+}
+
+/// Whether a variant of `variant_len` bytes is dropped for a clip of `source_len` bytes: a
+/// variant is kept only when it is smaller than its clip (the rule of the model lane's `.br`
+/// sidecars). The build applies it to what [`mono_ogg`] returns.
+pub fn size_gated(source_len: usize, variant_len: usize) -> bool {
+    variant_len >= source_len
 }
 
 /// Source channel count, sample rate and frame count of a clip (for checks and tests).
@@ -840,7 +854,14 @@ mod tests {
     #[test]
     fn only_a_missing_file_is_retried() {
         use NoAudioVariant::*;
-        for r in [AlreadyMono, Undecodable, Unsupported, TooLong, Error] {
+        for r in [
+            AlreadyMono,
+            Undecodable,
+            Unsupported,
+            TooLong,
+            SizeGate,
+            Error,
+        ] {
             assert!(audio_reason_is_final(r));
         }
         assert!(!audio_reason_is_final(Missing));
@@ -856,5 +877,23 @@ mod tests {
             serde_json::to_value(Unsupported).unwrap(),
             serde_json::json!("unsupported")
         );
+        assert_eq!(
+            serde_json::to_value(SizeGate).unwrap(),
+            serde_json::json!("size-gate")
+        );
+    }
+
+    #[test]
+    fn a_variant_is_kept_only_when_smaller_than_its_clip() {
+        assert!(!size_gated(1000, 999));
+        assert!(size_gated(1000, 1000));
+        assert!(size_gated(1000, 1001));
+        // Half a second of 16-bit stereo PCM is far larger than its mono Ogg Vorbis.
+        let wav = sine_wav(2, 48_000, 0.5);
+        assert!(!size_gated(wav.len(), mono_ogg(&wav).unwrap().len()));
+        // 80 frames are 364 bytes of WAV: less than the headers of an Ogg Vorbis stream.
+        let tiny = sine_wav(2, 8_000, 0.01);
+        assert_eq!(tiny.len(), 364);
+        assert!(size_gated(tiny.len(), mono_ogg(&tiny).unwrap().len()));
     }
 }

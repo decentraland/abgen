@@ -43,7 +43,7 @@ pub struct BuildOptions {
     /// `e{N}`, so setting or changing it starts every class over without a release.
     pub epoch: Option<u32>,
     /// Audio variants (the `a` class, [`super::audio`]): each `.mp3` or `.ogg` clip as
-    /// one-channel Ogg Vorbis (a `.wav` or `.flac` clip gets none). Off by default (`ABGEN_BEVY_AUDIO=1` turns it on): a lane
+    /// one-channel Ogg Vorbis, kept when smaller than the clip (a `.wav` or `.flac` clip gets none). Off by default (`ABGEN_BEVY_AUDIO=1` turns it on): a lane
     /// in [`BuildOptions::lanes`] makes every stored manifest not current, so the lane stays
     /// opt-in until an operator schedules the rebuild it implies.
     pub audio: bool,
@@ -1054,6 +1054,7 @@ pub fn build_entity_variants(
                     variant_path: None,
                     variant_cid: None,
                     variant_size: None,
+                    gated_size: None,
                     reason: None,
                     reused: false,
                     times,
@@ -1085,6 +1086,15 @@ pub fn build_entity_variants(
                     tracing::warn!(entity = %entity, file = %file, "bevy audio variant panicked; skipped");
                     Err(NoAudioVariant::Error)
                 });
+                // Kept only when smaller than the clip: otherwise the original is the better
+                // download, and the final record keeps later builds from encoding it again.
+                let outcome = match outcome {
+                    Ok(ogg) if audio::size_gated(bytes.len(), ogg.len()) => {
+                        out.stat.gated_size = Some(ogg.len() as u64);
+                        Err(NoAudioVariant::SizeGate)
+                    }
+                    other => other,
+                };
                 match outcome {
                     Ok(ogg) => {
                         let e = entry(&key, &ogg, "audio", audio::AUDIO_FORMAT);
