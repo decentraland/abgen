@@ -115,9 +115,11 @@ pub fn resolve_world_bounded(
 
 pub(crate) struct WorldListing {
     pub scenes: Vec<WorldScene>,
+    #[cfg(feature = "server")]
     pub spawn_override: Option<(i64, i64)>,
 }
 
+#[cfg(any(feature = "server", test))]
 fn spawn_from_about(about: &serde_json::Value) -> Option<(i64, i64)> {
     let (x, y) = about.get("spawnCoordinates")?.as_str()?.split_once(',')?;
     Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
@@ -134,6 +136,7 @@ pub(crate) fn world_listing(
             .with_context(|| format!("parse {about_url}"))?;
     Ok(WorldListing {
         scenes: scenes_from_about(&about, worlds_url).with_context(|| about_url)?,
+        #[cfg(feature = "server")]
         spawn_override: spawn_from_about(&about),
     })
 }
