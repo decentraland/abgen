@@ -10,6 +10,13 @@ use crate::handlers;
 use crate::manifest_store::AbManifestStore;
 use crate::types::ActiveEntity;
 
+/// Entities and owner settings from the same World lookup.
+#[derive(Default)]
+pub struct ResolvedWorld {
+    pub entities: Vec<ActiveEntity>,
+    pub spawn_override: Option<(i64, i64)>,
+}
+
 #[async_trait]
 pub trait EntitySource: Send + Sync {
     async fn resolve_pointers(&self, pointers: &[String]) -> Result<Vec<ActiveEntity>, ApiError>;
@@ -17,6 +24,16 @@ pub trait EntitySource: Send + Sync {
     async fn resolve_profiles(&self, addresses: &[String]) -> Result<Vec<ActiveEntity>, ApiError>;
 
     async fn resolve_world(&self, world_name: &str) -> Result<Vec<ActiveEntity>, ApiError>;
+
+    async fn resolve_world_for_manifest(
+        &self,
+        world_name: &str,
+    ) -> Result<ResolvedWorld, ApiError> {
+        Ok(ResolvedWorld {
+            entities: self.resolve_world(world_name).await?,
+            spawn_override: None,
+        })
+    }
 
     async fn resolve_one(&self, id: &str) -> Result<Option<ActiveEntity>, ApiError> {
         let mut all = self

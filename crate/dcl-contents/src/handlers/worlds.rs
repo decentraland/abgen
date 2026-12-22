@@ -15,13 +15,16 @@ pub async fn get_world_manifest(
         return Err(ApiError::bad_request("A valid world name is required"));
     }
 
-    let ents = state.content.resolve_world(&world_name).await?;
+    let world = state
+        .content
+        .resolve_world_for_manifest(&world_name)
+        .await?;
     let denylist = state.world_policy.denylist().await?;
 
     let mut occupied_set: BTreeSet<String> = BTreeSet::new();
     let mut matched = false;
     let mut base_coordinate: Option<String> = None;
-    for ent in &ents {
+    for ent in &world.entities {
         if ent.entity_type != "scene" {
             continue;
         }
@@ -55,7 +58,14 @@ pub async fn get_world_manifest(
     let occupied: Vec<String> = occupied_set.into_iter().collect();
     let total = occupied.len();
 
-    let spawn = compute_spawn(&state, &world_name, &occupied, base_coordinate.as_deref()).await?;
+    let spawn = compute_spawn(
+        &state,
+        &world_name,
+        &occupied,
+        base_coordinate.as_deref(),
+        world.spawn_override,
+    )
+    .await?;
 
     Ok(Json(WorldManifest {
         occupied,
@@ -81,12 +91,14 @@ async fn compute_spawn(
     world_name: &str,
     occupied: &[String],
     base_coordinate: Option<&str>,
+    source_spawn: Option<(i64, i64)>,
 ) -> Result<Coordinate, ApiError> {
     if occupied.is_empty() {
         return Ok(Coordinate { x: 0, y: 0 });
     }
     let bounds = bounds_from_parcels(occupied);
-    if let Some((x, y)) = state.world_policy.spawn_override(world_name).await? {
+    let configured = state.world_policy.spawn_override(world_name).await?;
+    if let Some((x, y)) = configured.or(source_spawn) {
         let c = Coordinate { x, y };
         if in_bounds(&c, &bounds) {
             return Ok(c);
