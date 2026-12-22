@@ -25,6 +25,8 @@ pub trait EntitySource: Send + Sync {
 
     async fn resolve_world(&self, world_name: &str) -> Result<Vec<ActiveEntity>, ApiError>;
 
+    /// The default supports sources that only know about entities. Wrappers
+    /// should forward this method too so they preserve the source's spawn.
     async fn resolve_world_for_manifest(
         &self,
         world_name: &str,

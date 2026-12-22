@@ -308,7 +308,7 @@ mod tests {
         use axum::response::IntoResponse;
         use serde_json::json;
 
-        use super::super::get_world_manifest;
+        use super::super::{compute_spawn, get_world_manifest};
         use crate::registry::testutil::{entity, open_state, state_with, StubPolicy};
         use crate::types::ActiveEntity;
 
@@ -380,6 +380,38 @@ mod tests {
                 .err()
                 .unwrap();
             assert_eq!(invalid.into_response().status().as_u16(), 400);
+        }
+
+        #[tokio::test]
+        async fn an_explicit_policy_takes_precedence_over_the_world_source() {
+            let tmp = tmp_root("policy");
+            let occupied = ["1,1".to_string(), "1,2".to_string(), "1,3".to_string()];
+            // An out-of-bounds policy falls back to the base even when the
+            // source supplied a usable spawn. Only an absent policy defers.
+            for (spawn, expected) in [
+                (Some((1, 3)), (1, 3)),
+                (Some((9, 9)), (1, 1)),
+                (None, (1, 2)),
+            ] {
+                let state = state_with(
+                    Vec::new(),
+                    Arc::new(StubPolicy {
+                        denylist: HashSet::new(),
+                        spawn,
+                    }),
+                    &tmp,
+                );
+                let result = compute_spawn(
+                    &state,
+                    "myworld.dcl.eth",
+                    &occupied,
+                    Some("1,1"),
+                    Some((1, 2)),
+                )
+                .await
+                .unwrap();
+                assert_eq!((result.x, result.y), expected);
+            }
         }
 
         #[tokio::test]
