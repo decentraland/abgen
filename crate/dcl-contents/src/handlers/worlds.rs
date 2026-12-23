@@ -15,13 +15,16 @@ pub async fn get_world_manifest(
         return Err(ApiError::bad_request("A valid world name is required"));
     }
 
-    let ents = state.content.resolve_world(&world_name).await?;
+    let world = state
+        .content
+        .resolve_world_for_manifest(&world_name)
+        .await?;
     let denylist = state.world_policy.denylist().await?;
 
     let mut occupied_set: BTreeSet<String> = BTreeSet::new();
     let mut matched = false;
     let mut base_coordinate: Option<String> = None;
-    for ent in &ents {
+    for ent in &world.entities {
         if ent.entity_type != "scene" {
             continue;
         }
@@ -55,7 +58,14 @@ pub async fn get_world_manifest(
     let occupied: Vec<String> = occupied_set.into_iter().collect();
     let total = occupied.len();
 
-    let spawn = compute_spawn(&state, &world_name, &occupied, base_coordinate.as_deref()).await?;
+    let spawn = compute_spawn(
+        &state,
+        &world_name,
+        &occupied,
+        base_coordinate.as_deref(),
+        world.spawn_override,
+    )
+    .await?;
 
     Ok(Json(WorldManifest {
         occupied,
@@ -81,12 +91,14 @@ async fn compute_spawn(
     world_name: &str,
     occupied: &[String],
     base_coordinate: Option<&str>,
+    source_spawn: Option<(i64, i64)>,
 ) -> Result<Coordinate, ApiError> {
     if occupied.is_empty() {
         return Ok(Coordinate { x: 0, y: 0 });
     }
     let bounds = bounds_from_parcels(occupied);
-    if let Some((x, y)) = state.world_policy.spawn_override(world_name).await? {
+    let configured = state.world_policy.spawn_override(world_name).await?;
+    if let Some((x, y)) = configured.or(source_spawn) {
         let c = Coordinate { x, y };
         if in_bounds(&c, &bounds) {
             return Ok(c);
@@ -296,7 +308,7 @@ mod tests {
         use axum::response::IntoResponse;
         use serde_json::json;
 
-        use super::super::get_world_manifest;
+        use super::super::{compute_spawn, get_world_manifest};
         use crate::registry::testutil::{entity, open_state, state_with, StubPolicy};
         use crate::types::ActiveEntity;
 
@@ -368,6 +380,38 @@ mod tests {
                 .err()
                 .unwrap();
             assert_eq!(invalid.into_response().status().as_u16(), 400);
+        }
+
+        #[tokio::test]
+        async fn an_explicit_policy_takes_precedence_over_the_world_source() {
+            let tmp = tmp_root("policy");
+            let occupied = ["1,1".to_string(), "1,2".to_string(), "1,3".to_string()];
+            // An out-of-bounds policy falls back to the base even when the
+            // source supplied a usable spawn. Only an absent policy defers.
+            for (spawn, expected) in [
+                (Some((1, 3)), (1, 3)),
+                (Some((9, 9)), (1, 1)),
+                (None, (1, 2)),
+            ] {
+                let state = state_with(
+                    Vec::new(),
+                    Arc::new(StubPolicy {
+                        denylist: HashSet::new(),
+                        spawn,
+                    }),
+                    &tmp,
+                );
+                let result = compute_spawn(
+                    &state,
+                    "myworld.dcl.eth",
+                    &occupied,
+                    Some("1,1"),
+                    Some((1, 2)),
+                )
+                .await
+                .unwrap();
+                assert_eq!((result.x, result.y), expected);
+            }
         }
 
         #[tokio::test]

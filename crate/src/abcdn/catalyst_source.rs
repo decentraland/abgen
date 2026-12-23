@@ -4,7 +4,7 @@ use std::io::Read;
 use std::time::Duration;
 
 use dcl_contents::errors::ApiError;
-use dcl_contents::registry::{async_trait, EntitySource};
+use dcl_contents::registry::{async_trait, EntitySource, ResolvedWorld};
 use dcl_contents::types::{ActiveEntity, ContentFile};
 
 const PROXY_TIMEOUT_SECS: u64 = 10;
@@ -114,19 +114,26 @@ impl EntitySource for CatalystEntitySource {
     }
 
     async fn resolve_world(&self, world_name: &str) -> Result<Vec<ActiveEntity>, ApiError> {
+        Ok(self.resolve_world_for_manifest(world_name).await?.entities)
+    }
+
+    async fn resolve_world_for_manifest(
+        &self,
+        world_name: &str,
+    ) -> Result<ResolvedWorld, ApiError> {
         let Some(worlds_url) = self.worlds_url.clone() else {
-            return Ok(Vec::new());
+            return Ok(ResolvedWorld::default());
         };
         let name = world_name.to_string();
         run_blocking(move || {
             let secs = crate::worlds::SERVE_FETCH_TIMEOUT_SECS;
-            let scenes = match crate::worlds::resolve_world_bounded(&worlds_url, &name, secs) {
-                Ok(scenes) => scenes,
-                Err(e) if world_not_found(&e) => return Ok(Vec::new()),
+            let listing = match crate::worlds::world_listing(&worlds_url, &name, secs) {
+                Ok(listing) => listing,
+                Err(e) if world_not_found(&e) => return Ok(ResolvedWorld::default()),
                 Err(e) => return Err(ApiError::upstream(format!("world {name}: {e:#}"))),
             };
             let mut out = Vec::new();
-            for scene in scenes {
+            for scene in listing.scenes {
                 match crate::worlds::fetch_scene_entity(&scene, secs) {
                     Ok(v) => out.extend(parse_active_entity(&v)),
                     Err(e) => tracing::warn!(
@@ -136,7 +143,10 @@ impl EntitySource for CatalystEntitySource {
                     ),
                 }
             }
-            Ok(out)
+            Ok(ResolvedWorld {
+                entities: out,
+                spawn_override: listing.spawn_override,
+            })
         })
         .await
     }

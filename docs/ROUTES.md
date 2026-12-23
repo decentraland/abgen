@@ -80,6 +80,11 @@ entity source at boot:
   and need `ABGEN_WORLDS_CONTENT_URL` enabled (default: the public worlds server; disabled means
   empty world results). Proxy mode serves an empty deployer.
 
+For World manifests, the proxy uses the owner's `spawnCoordinates` from the same
+`/about` response as the scene list when the coordinates fall within the World bounds.
+Otherwise it uses the scene base or parcel centroid. The standalone content DB resolver
+has no owner spawn data, so enabling it can move the entrance back to the base or centroid.
+
 In both modes the standalone server mounts an open world policy (empty denylist) - the
 `WorldPolicy` trait in `crate/dcl-contents` is the seam for a deployment that supplies one.
 `GET /health` reports the active mode: `content-db` or `catalyst-proxy`.

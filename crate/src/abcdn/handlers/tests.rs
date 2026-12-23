@@ -1055,23 +1055,39 @@ async fn registry_proxy_world_manifest_from_worlds_server() {
             )]
         }
     });
-    let (whost, _wseen) = crate::live::stub::serve(vec![(
-        "/world/myworld.dcl.eth/about".to_string(),
-        200,
-        about.to_string().into_bytes(),
-    )]);
-    let state = mk_registry_state(&dir, "http://127.0.0.1:9", Some(format!("http://{whost}")));
+    let state_for = |spawn: Option<&str>| {
+        let mut payload = about.clone();
+        if let Some(spawn) = spawn {
+            payload["spawnCoordinates"] = serde_json::json!(spawn);
+        }
+        let (whost, seen) = crate::live::stub::serve(vec![(
+            "/world/myworld.dcl.eth/about".to_string(),
+            200,
+            payload.to_string().into_bytes(),
+        )]);
+        let state = mk_registry_state(&dir, "http://127.0.0.1:9", Some(format!("http://{whost}")));
+        (state, seen)
+    };
+    for (spawn, expected) in [
+        (None, (1, 1)),
+        (Some("1,2"), (1, 2)),
+        (Some("1,2,3"), (1, 1)),
+        (Some("1,9"), (1, 1)),
+    ] {
+        let (state, seen) = state_for(spawn);
+        let axum::Json(m) = dcl_contents::handlers::worlds::get_world_manifest(
+            State(state),
+            Path("myworld.dcl.eth".to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(m.occupied, vec!["1,1".to_string(), "1,2".to_string()]);
+        assert_eq!((m.spawn_coordinate.x, m.spawn_coordinate.y), expected);
+        assert_eq!(m.total, 2);
+    }
 
-    let axum::Json(m) = dcl_contents::handlers::worlds::get_world_manifest(
-        State(state.clone()),
-        Path("myworld.dcl.eth".to_string()),
-    )
-    .await
-    .unwrap();
-    assert_eq!(m.occupied, vec!["1,1".to_string(), "1,2".to_string()]);
-    assert_eq!((m.spawn_coordinate.x, m.spawn_coordinate.y), (1, 1));
-    assert_eq!(m.total, 2);
-
+    let (state, _) = state_for(None);
     let missing = dcl_contents::handlers::worlds::get_world_manifest(
         State(state),
         Path("nosuch.dcl.eth".to_string()),

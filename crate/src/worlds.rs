@@ -110,11 +110,35 @@ pub fn resolve_world_bounded(
     name: &str,
     timeout_secs: u64,
 ) -> Result<Vec<WorldScene>> {
+    Ok(world_listing(worlds_url, name, timeout_secs)?.scenes)
+}
+
+pub(crate) struct WorldListing {
+    pub scenes: Vec<WorldScene>,
+    #[cfg(feature = "server")]
+    pub spawn_override: Option<(i64, i64)>,
+}
+
+#[cfg(any(feature = "server", test))]
+fn spawn_from_about(about: &serde_json::Value) -> Option<(i64, i64)> {
+    let (x, y) = about.get("spawnCoordinates")?.as_str()?.split_once(',')?;
+    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+}
+
+pub(crate) fn world_listing(
+    worlds_url: &str,
+    name: &str,
+    timeout_secs: u64,
+) -> Result<WorldListing> {
     let about_url = format!("{}/world/{name}/about", worlds_url.trim_end_matches('/'));
     let about: serde_json::Value =
         serde_json::from_slice(&http_get_timeout(&about_url, timeout_secs)?)
             .with_context(|| format!("parse {about_url}"))?;
-    scenes_from_about(&about, worlds_url).with_context(|| about_url)
+    Ok(WorldListing {
+        scenes: scenes_from_about(&about, worlds_url).with_context(|| about_url)?,
+        #[cfg(feature = "server")]
+        spawn_override: spawn_from_about(&about),
+    })
 }
 
 fn ip_is_blocked(ip: &IpAddr) -> bool {
@@ -373,6 +397,25 @@ mod tests {
             assert!(guard_base_url_with(url, false).is_ok(), "{url} should pass");
         }
         assert!(guard_base_url_with("http://127.0.0.1:8000/contents/", true).is_ok());
+    }
+
+    #[test]
+    fn about_spawn_requires_a_single_signed_pair() {
+        use serde_json::json;
+        assert_eq!(
+            spawn_from_about(&json!({"spawnCoordinates": " -5, 2 "})),
+            Some((-5, 2))
+        );
+        for value in [
+            json!(null),
+            json!([1, 2]),
+            json!("1,2,3"),
+            json!("1,y"),
+            json!("1"),
+        ] {
+            assert_eq!(spawn_from_about(&json!({"spawnCoordinates": value})), None);
+        }
+        assert_eq!(spawn_from_about(&json!({})), None);
     }
 
     #[test]
